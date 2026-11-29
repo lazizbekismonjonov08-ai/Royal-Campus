@@ -23,8 +23,14 @@ import {
   formatPassportNumber,
   isValidPassportNumber,
   getPassportValidationError,
+  UZ_PHONE_PREFIX,
+  formatUzPhoneInput,
+  isUzPhoneEmpty,
+  isValidUzPhone,
+  getNormalizedOptionalUzPhone,
 } from '../utils/maskUtils';
 import { BirthDateInput } from '../components/BirthDateInput';
+import { UzPhoneInput } from '../components/UzPhoneInput';
 import { DatePickerDDMMYYYY } from '../components/DatePickerDDMMYYYY';
 import { PaymentDurationSelector } from '../components/PaymentDurationSelector';
 import { validateCalendarDate } from '../utils/dateValidation';
@@ -47,7 +53,6 @@ import {
   safeAmount,
 } from '../utils/billingUtils';
 import { PaymentExpiryBadge } from '../components/PaymentExpiryBadge';
-import { formatUzPhoneDisplay, normalizePhoneKey } from '../utils/authCrypto';
 
 interface AddEditProps {
   onClose: () => void;
@@ -82,7 +87,7 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
 
   const [formData, setFormData] = useState({
     fullName: '',
-    phone: '',
+    phone: UZ_PHONE_PREFIX,
     birthDate: '',
     passportNumber: '',
     university: '',
@@ -90,7 +95,7 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
     degreeLevel: 'Bakalavr',
     course: 1 as number | string,
     group: '',
-    parentPhone: '',
+    parentPhone: UZ_PHONE_PREFIX,
     permanentAddress: '',
     roomType: 'comfort' as RoomType,
   });
@@ -302,7 +307,7 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
   const hasUnsavedChanges =
     !createdResult &&
     (formData.fullName.trim().length > 0 ||
-      formData.phone.trim().length > 0 ||
+      !isUzPhoneEmpty(formData.phone) ||
       formData.passportNumber.trim().length > 0 ||
       formData.university.trim().length > 0);
 
@@ -321,11 +326,6 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
     window.setTimeout(() => setCopiedCred(null), 2000);
   };
 
-  const isPhoneValid = (raw: string): boolean => {
-    const digits = raw.replace(/\D/g, '');
-    return digits.length >= 9 && digits.length <= 15;
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -335,7 +335,7 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
       return;
     }
 
-    if (!isPhoneValid(formData.phone)) {
+    if (!isValidUzPhone(formData.phone)) {
       setPhoneError(t('app.errPhone'));
       return;
     }
@@ -352,7 +352,7 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
       return;
     }
 
-    if (formData.parentPhone.trim() && !isPhoneValid(formData.parentPhone)) {
+    if (!isUzPhoneEmpty(formData.parentPhone) && !isValidUzPhone(formData.parentPhone)) {
       setParentPhoneError(t('app.errParentPhone'));
       return;
     }
@@ -372,15 +372,8 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
 
     setIsSubmitting(true);
     try {
-      const phoneKey = normalizePhoneKey(formData.phone);
-      const formattedPhone =
-        phoneKey.length >= 9 ? formatUzPhoneDisplay(formData.phone) : formData.phone.trim();
-      const parentPhoneKey = normalizePhoneKey(formData.parentPhone);
-      const formattedParentPhone = formData.parentPhone.trim()
-        ? parentPhoneKey.length >= 9
-          ? formatUzPhoneDisplay(formData.parentPhone)
-          : formData.parentPhone.trim()
-        : '';
+      const formattedPhone = formatUzPhoneInput(formData.phone);
+      const formattedParentPhone = getNormalizedOptionalUzPhone(formData.parentPhone);
 
       const normalizedDateTime = ensureDateTimeValue(paymentDate);
       const resolvedPaidUntil =
@@ -681,16 +674,15 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
                     <label className="block font-semibold text-slate-700 mb-1">
                       {t('students.phone')} <span className="text-rose-500">*</span>
                     </label>
-                    <input
-                      type="tel"
+                    <UzPhoneInput
                       required
-                      placeholder={t('students.modal.phonePlaceholder')}
+                      ariaLabel={t('students.phone')}
                       value={formData.phone}
-                      onChange={(e) => {
-                        setFormData({ ...formData, phone: e.target.value });
+                      onChange={(formatted) => {
+                        setFormData({ ...formData, phone: formatted });
                         if (phoneError) setPhoneError(null);
                       }}
-                      className={`${inputBaseClass} ${
+                      className={`${inputBaseClass} tabular-nums ${
                         phoneError ? 'border-rose-400 bg-rose-50/40' : ''
                       }`}
                     />
@@ -763,15 +755,14 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
                         ({t('students.modal.optionalHint')})
                       </span>
                     </label>
-                    <input
-                      type="tel"
-                      placeholder={t('students.modal.phonePlaceholder')}
+                    <UzPhoneInput
+                      ariaLabel={t('students.parentPhone')}
                       value={formData.parentPhone}
-                      onChange={(e) => {
-                        setFormData({ ...formData, parentPhone: e.target.value });
+                      onChange={(formatted) => {
+                        setFormData({ ...formData, parentPhone: formatted });
                         if (parentPhoneError) setParentPhoneError(null);
                       }}
-                      className={`${inputBaseClass} ${
+                      className={`${inputBaseClass} tabular-nums ${
                         parentPhoneError ? 'border-rose-400 bg-rose-50/40' : ''
                       }`}
                     />

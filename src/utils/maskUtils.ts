@@ -67,3 +67,105 @@ export function getPassportValidationError(value: string, language: Language = '
   if (language === 'en') return "Passport must strictly match the 'XX1234567' format (e.g. AA1234567)";
   return "Pasport 'XX1234567' formatiga qat'iy mos kelishi shart (masalan: AA1234567)";
 }
+
+/**
+ * Locked Uzbekistan phone prefix. Users only type the 9 subscriber digits after "+998 ".
+ */
+export const UZ_PHONE_PREFIX = '+998 ';
+
+/**
+ * Extracts up to 9 Uzbekistan subscriber digits from an input string that may
+ * already include the locked "+998 " prefix or a pasted "+998..." / "998..." prefix.
+ * Preserves legitimate operator codes like 99 (Uzmobile) and 98 (Perfectum)
+ * such as "+998 99 812 34 56" without falsely stripping "998".
+ */
+export function extractUzSubscriberDigits(raw: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+
+  // If the user somehow reduced the prefix itself (e.g. "+99", "+9", "+") on a mobile keyboard,
+  // treat it as 0 subscriber digits so the locked prefix stays clean.
+  if (
+    trimmed === '' ||
+    trimmed === '+' ||
+    trimmed === '+9' ||
+    trimmed === '+99' ||
+    trimmed === '+998'
+  ) {
+    return '';
+  }
+
+  let remainder = raw;
+  const startsWithPlus998 = /^\s*\+998/.test(raw);
+  if (startsWithPlus998) {
+    remainder = raw.replace(/^\s*\+998\s*/, '');
+    // If the user pasted "+998901234567" right after "+998 ", strip the duplicated "+998"
+    if (/^\s*\+998/.test(remainder)) {
+      remainder = remainder.replace(/^\s*\+998\s*/, '');
+    }
+    let digits = remainder.replace(/\D/g, '');
+    if (digits.length > 9 && digits.startsWith('998')) {
+      digits = digits.slice(3);
+    }
+    return digits.slice(0, 9);
+  }
+
+  // Value did not start with "+998" (e.g., pasted "998901234567", "+998...", or "901234567")
+  let digits = raw.replace(/\D/g, '');
+  if (digits.length > 9 && digits.startsWith('998')) {
+    digits = digits.slice(3);
+  }
+  return digits.slice(0, 9);
+}
+
+/**
+ * Formats a Uzbekistan phone input value with a locked "+998 " prefix and
+ * "+998 XX XXX XX XX" grouping capped at 9 subscriber digits.
+ */
+export function formatUzPhoneInput(raw: string): string {
+  const digits = extractUzSubscriberDigits(raw);
+  if (digits.length === 0) return UZ_PHONE_PREFIX;
+
+  const p1 = digits.slice(0, 2);
+  const p2 = digits.slice(2, 5);
+  const p3 = digits.slice(5, 7);
+  const p4 = digits.slice(7, 9);
+
+  let out = `${UZ_PHONE_PREFIX}${p1}`;
+  if (p2) out += ` ${p2}`;
+  if (p3) out += ` ${p3}`;
+  if (p4) out += ` ${p4}`;
+  return out;
+}
+
+/**
+ * Parses a pasted phone string (e.g. "+998901234567", "998901234567",
+ * "+998 (90) 123-45-67", "90 123 45 67") into "+998 XX XXX XX XX".
+ */
+export function parsePastedUzPhone(pasted: string): string {
+  return formatUzPhoneInput(pasted);
+}
+
+/**
+ * Returns true if the phone field has no subscriber digits typed yet ("" or untouched "+998 ").
+ */
+export function isUzPhoneEmpty(value: string): boolean {
+  return extractUzSubscriberDigits(value).length === 0;
+}
+
+/**
+ * Returns true if the phone field contains exactly 9 Uzbekistan subscriber digits after "+998 ".
+ */
+export function isValidUzPhone(value: string): boolean {
+  return extractUzSubscriberDigits(value).length === 9;
+}
+
+/**
+ * For optional phone fields (e.g. parentPhone), returns "" when untouched ("+998 "),
+ * or the cleanly formatted "+998 XX XXX XX XX" when digits were entered.
+ */
+export function getNormalizedOptionalUzPhone(value: string): string {
+  if (isUzPhoneEmpty(value)) return '';
+  return formatUzPhoneInput(value);
+}
+

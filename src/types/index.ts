@@ -275,9 +275,13 @@ export interface DisciplineRecord {
 
 export interface NotificationItem {
   id: string;
+  eventKey?: string;
   type: 'payment' | 'application' | 'issue' | 'system' | 'discipline';
   title: string;
   message: string;
+  titleKey?: string;
+  messageKey?: string;
+  params?: Record<string, string | number>;
   date: string;
   isRead: boolean;
   recipientRole?: Role | 'all';

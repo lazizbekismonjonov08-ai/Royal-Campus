@@ -4,6 +4,11 @@ import { uz } from './locales/uz';
 import { ru } from './locales/ru';
 import { en } from './locales/en';
 
+import {
+  formatNotificationDateTimeLocal,
+  formatNotificationTimeLocal,
+} from '../utils/notificationUtils';
+
 const STORAGE_KEY = 'ROYAL_CAMPUS_LANG';
 
 const dictionaries: Record<Language, TranslationDictionary> = {
@@ -21,6 +26,7 @@ interface I18nContextType {
   formatPercent: (value: number, decimals?: number) => string;
   formatDate: (date: string | Date, options?: Intl.DateTimeFormatOptions) => string;
   formatDateTime: (date: string | Date) => string;
+  formatTime: (date: string | Date) => string;
 }
 
 const I18nContext = createContext<I18nContextType | undefined>(undefined);
@@ -128,38 +134,15 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  const formatDateTime = useCallback(
-    (dateVal: string | Date): string => {
-      if (!dateVal) return '';
-      try {
-        if (typeof dateVal === 'string') {
-          const trimmed = dateVal.trim();
-          const isoDateTimeMatch = trimmed.match(
-            /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/
-          );
-          if (isoDateTimeMatch) {
-            const [, y, m, d, hh, mm] = isoDateTimeMatch;
-            if (hh && mm) {
-              return `${d}.${m}.${y}, ${hh}:${mm}`;
-            }
-            return `${d}.${m}.${y}`;
-          }
-        }
-        const d = typeof dateVal === 'string' ? new Date(dateVal) : dateVal;
-        if (isNaN(d.getTime())) return String(dateVal);
+  const formatDateTime = useCallback((dateVal: string | Date): string => {
+    if (!dateVal) return '';
+    return formatNotificationDateTimeLocal(dateVal);
+  }, []);
 
-        const dd = String(d.getDate()).padStart(2, '0');
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const yyyy = d.getFullYear();
-        const hh = String(d.getHours()).padStart(2, '0');
-        const min = String(d.getMinutes()).padStart(2, '0');
-        return `${dd}.${mm}.${yyyy}, ${hh}:${min}`;
-      } catch {
-        return String(dateVal);
-      }
-    },
-    []
-  );
+  const formatTime = useCallback((dateVal: string | Date): string => {
+    if (!dateVal) return '';
+    return formatNotificationTimeLocal(dateVal);
+  }, []);
 
   const formatPercent = useCallback(
     (value: number, decimals: number = 2): string => {
@@ -185,8 +168,9 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       formatPercent,
       formatDate,
       formatDateTime,
+      formatTime,
     }),
-    [language, setLanguage, t, formatCurrency, formatNumber, formatPercent, formatDate, formatDateTime]
+    [language, setLanguage, t, formatCurrency, formatNumber, formatPercent, formatDate, formatDateTime, formatTime]
   );
 
   return <I18nContext.Provider value={contextValue}>{children}</I18nContext.Provider>;

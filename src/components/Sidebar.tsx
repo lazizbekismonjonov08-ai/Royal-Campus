@@ -28,6 +28,7 @@ import { BrandLogo } from './BrandLogo';
 import { ModalCloseButton } from './ModalCloseButton';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { Role } from '../types';
+import { filterNotificationsForSession } from '../utils/notificationUtils';
 
 interface SidebarProps {
   activeView: string;
@@ -46,10 +47,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isStaffSession = false,
   onLogout,
 }) => {
-  const { role, setRole, currentUserName, activeStaffUser } = useDorm();
+  const { role, setRole, currentUserName, activeStaffUser, activeStudentId, notifications } = useDorm();
   const { t } = useI18n();
 
   const isStudent = role === 'student';
+  const unreadNotifCount = filterNotificationsForSession(notifications, role, activeStudentId).filter(
+    (n) => !n.isRead
+  ).length;
 
   // Prevent background scrolling when mobile drawer is open
   useEffect(() => {
@@ -234,7 +238,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }`}
           >
             <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#101C32]' : 'text-[#C6A15B]'}`} />
-            <span className="truncate">{t(item.labelKey)}</span>
+            <span className="truncate flex-1 text-left">{t(item.labelKey)}</span>
+            {item.id === 'S120_Notifications' && unreadNotifCount > 0 && (
+              <span
+                className={`min-w-[18px] h-[18px] px-1.5 rounded-full text-[10px] font-extrabold leading-none flex items-center justify-center tabular-nums shrink-0 ${
+                  isActive ? 'bg-[#101C32] text-[#C6A15B]' : 'bg-[#C6A15B] text-[#101C32]'
+                }`}
+              >
+                {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+              </span>
+            )}
           </button>
         );
       })}

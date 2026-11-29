@@ -60,6 +60,10 @@ import {
   safeAmount,
 } from '../utils/billingUtils';
 import {
+  appendUniqueNotification,
+  sanitizeAndDedupeNotifications,
+} from '../utils/notificationUtils';
+import {
   generateSeedData,
   INITIAL_SETTINGS,
   INITIAL_COMMON_AREAS,
@@ -339,6 +343,9 @@ interface DormContextType {
   updateSettings: (newSettings: DormSettings) => void;
   resetToDefaults: () => void;
   markNotificationAsRead: (id: string) => void;
+  markAllNotificationsAsRead: () => void;
+  clearNotifications: () => void;
+  deleteNotification: (id: string) => void;
 
   // Access Control & Hikvision Integration
   accessTerminals: AccessTerminal[];
@@ -589,6 +596,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!Array.isArray(parsed.staffUsers)) {
           parsed.staffUsers = [];
         }
+        // Always sanitize & deduplicate notifications on load (purges any legacy fake/seed entries)
+        parsed.notifications = sanitizeAndDedupeNotifications(parsed.notifications);
         return parsed;
       }
     } catch (e) {
@@ -1340,11 +1349,21 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : `${finalStudent.fullName} rezident sifatida ro‘yxatga olindi.`;
 
       const residentNotif: NotificationItem = {
-        id: `notif-resident-${Date.now()}`,
+        id: `notif-resident-${newId}`,
+        eventKey: `resident:${newId}`,
         type: 'application',
         title: 'Yangi rezident qo‘shildi',
         message: notifMessage,
-        date: nowIso.replace('T', ' ').slice(0, 16),
+        titleKey: 'notifications.event.newResidentTitle',
+        messageKey:
+          liveRoom && bedLabel
+            ? 'notifications.event.newResidentPlacedMsg'
+            : 'notifications.event.newResidentMsg',
+        params:
+          liveRoom && bedLabel
+            ? { name: finalStudent.fullName, room: liveRoom.roomNumber, bed: bedLabel }
+            : { name: finalStudent.fullName },
+        date: nowIso,
         isRead: false,
         recipientRole: 'all',
         studentId: newId,
@@ -1358,7 +1377,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         payments: nextPayments,
         billingLedgers: nextBillingLedgers,
         userAccounts: nextUserAccounts,
-        notifications: [residentNotif, ...prev.notifications],
+        notifications: appendUniqueNotification(prev.notifications, residentNotif),
       };
     });
 
@@ -1676,29 +1695,33 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       appData.monthlyTariff ??
       (prefType ? settings.roomTariffs?.[prefType] ?? INITIAL_SETTINGS.roomTariffs[prefType] : undefined);
 
+    const eventIso = new Date().toISOString();
     const newApp: Application = {
       ...appData,
       id: generatedId,
       monthlyTariff: resolvedMonthlyTariff,
       status: 'new',
-      submittedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
+      submittedAt: getCurrentLocalDateTime().replace('T', ' '),
+    };
+
+    const appNotif: NotificationItem = {
+      id: `notif-app-${newApp.id}`,
+      eventKey: `application:${newApp.id}`,
+      type: 'application',
+      title: 'Yangi ariza kelib tushdi',
+      message: `${newApp.fullName} (${newApp.id}) yotoqxonaga joylashish uchun ariza topshirdi.`,
+      titleKey: 'notifications.event.newApplicationTitle',
+      messageKey: 'notifications.event.newApplicationMsg',
+      params: { name: newApp.fullName, id: newApp.id },
+      date: eventIso,
+      isRead: false,
+      recipientRole: 'receptionist',
     };
 
     setState((prev: typeof state) => ({
       ...prev,
       applications: [newApp, ...prev.applications],
-      notifications: [
-        {
-          id: `notif-${Date.now()}`,
-          type: 'application',
-          title: 'Yangi Ariza kelib tushdi',
-          message: `${newApp.fullName} (${newApp.id}) yotoqxonaga a'zo bo'lish uchun ariza topshirdi.`,
-          date: new Date().toISOString().replace('T', ' ').slice(0, 16),
-          isRead: false,
-          recipientRole: 'receptionist',
-        },
-        ...prev.notifications,
-      ],
+      notifications: appendUniqueNotification(prev.notifications, appNotif),
     }));
 
     void syncUpsertApplication(newApp, null);
@@ -2385,11 +2408,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : [nextAccount, ...existingAccounts];
 
       const studentNotif: NotificationItem = {
-        id: `notif-assign-${Date.now()}`,
+        id: `notif-assign-${liveStudent.id}-${bedId}`,
+        eventKey: `bed-assign:${liveStudent.id}:${bedId}`,
         type: 'application',
         title: 'Xona va o‘rin biriktirildi',
         message: `${liveStudent.fullName}: ${liveRoom.roomNumber}-xona, ${bedLabel}-o‘rin tasdiqlandi.`,
-        date: nowIso.replace('T', ' ').slice(0, 16),
+        titleKey: 'notifications.event.bedAssignedTitle',
+        messageKey: 'notifications.event.bedAssignedMsg',
+        params: { name: liveStudent.fullName, room: liveRoom.roomNumber, bed: bedLabel },
+        date: nowIso,
         isRead: false,
         recipientRole: 'student',
         studentId: liveStudent.id,
@@ -2404,7 +2431,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         payments: nextPayments,
         billingLedgers: nextBillingLedgers,
         userAccounts: nextUserAccounts,
-        notifications: [studentNotif, ...prev.notifications],
+        notifications: appendUniqueNotification(prev.notifications, studentNotif),
       };
     });
 
@@ -3396,6 +3423,25 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return c;
       });
 
+      const paymentNotif: NotificationItem = {
+        id: `notif-payment-${persistedPayment.id}`,
+        eventKey: `payment:${persistedPayment.id}`,
+        type: 'payment',
+        title: 'To‘lov muvaffaqiyatli qabul qilindi',
+        message: `${std?.fullName || appEntity?.fullName || 'Rezident'} tomonidan ${cleanAmount.toLocaleString()} UZS to‘landi (${formatMethodLabel(normMethod, 'uz')}).`,
+        titleKey: 'notifications.event.paymentReceivedTitle',
+        messageKey: 'notifications.event.paymentReceivedMsg',
+        params: {
+          name: std?.fullName || appEntity?.fullName || 'Rezident',
+          amount: cleanAmount.toLocaleString(),
+          method: formatMethodLabel(normMethod, 'uz'),
+        },
+        date: new Date().toISOString(),
+        isRead: false,
+        recipientRole: 'all',
+        studentId: paymentData.studentId,
+      };
+
       return {
         ...prev,
         payments: nextPayments,
@@ -3403,18 +3449,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         applications: updatedApplications,
         contracts: updatedContracts,
         billingLedgers: nextLedgers,
-        notifications: [
-          {
-            id: `notif-${Date.now()}`,
-            type: 'payment',
-            title: 'To\'lov muvaffaqiyatli qabul qilindi',
-            message: `${std?.fullName || appEntity?.fullName || 'Rezident'} tomonidan ${cleanAmount.toLocaleString()} UZS to'landi (${formatMethodLabel(normMethod, 'uz')}).`,
-            date: paymentDateTime.replace('T', ' '),
-            isRead: false,
-            recipientRole: 'all',
-          },
-          ...prev.notifications,
-        ],
+        notifications: appendUniqueNotification(prev.notifications, paymentNotif),
       };
     });
 
@@ -3979,30 +4014,34 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     priority: Issue['priority'];
     photoUrl?: string;
   }): Issue => {
+    const issueEventIso = new Date().toISOString();
     const newIssue: Issue = {
       id: `iss-${Date.now()}`,
       ...issueData,
       reportedBy: currentUserName,
       reporterRole: role,
       status: 'open',
-      createdAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
+      createdAt: getCurrentLocalDateTime().replace('T', ' '),
+    };
+
+    const issueNotif: NotificationItem = {
+      id: `notif-issue-${newIssue.id}`,
+      eventKey: `issue:${newIssue.id}`,
+      type: 'issue',
+      title: 'Yangi muammo bildirildi',
+      message: `${issueData.location}: ${issueData.description}`,
+      titleKey: 'notifications.event.newIssueTitle',
+      messageKey: 'notifications.event.newIssueMsg',
+      params: { location: issueData.location, description: issueData.description },
+      date: issueEventIso,
+      isRead: false,
+      recipientRole: 'cleaner',
     };
 
     setState((prev: typeof state) => ({
       ...prev,
       issues: [newIssue, ...prev.issues],
-      notifications: [
-        {
-          id: `notif-${Date.now()}`,
-          type: 'issue',
-          title: 'Yangi Muammo Bildirildi',
-          message: `${issueData.location}: ${issueData.description}`,
-          date: new Date().toISOString().replace('T', ' ').slice(0, 16),
-          isRead: false,
-          recipientRole: 'cleaner',
-        },
-        ...prev.notifications,
-      ],
+      notifications: appendUniqueNotification(prev.notifications, issueNotif),
     }));
 
     addAudit('Muammo yaratildi', 'Issue', newIssue.id, undefined, issueData.description);
@@ -4043,21 +4082,30 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       date: new Date().toISOString().slice(0, 10),
     };
 
+    const discEventIso = new Date().toISOString();
+    const discNotif: NotificationItem = {
+      id: `notif-discipline-${newRecord.id}`,
+      eventKey: `discipline:${newRecord.id}`,
+      type: 'discipline',
+      title: 'Intizomiy ogohlantirish',
+      message: `${std?.fullName || 'Talaba'}: ${record.violationReason} (+${record.penaltyPoints} ball)`,
+      titleKey: 'notifications.event.disciplineTitle',
+      messageKey: 'notifications.event.disciplineMsg',
+      params: {
+        name: std?.fullName || 'Talaba',
+        reason: record.violationReason,
+        points: record.penaltyPoints,
+      },
+      date: discEventIso,
+      isRead: false,
+      recipientRole: 'manager',
+      studentId: record.studentId,
+    };
+
     setState((prev: typeof state) => ({
       ...prev,
       disciplineRecords: [newRecord, ...prev.disciplineRecords],
-      notifications: [
-        {
-          id: `notif-${Date.now()}`,
-          type: 'discipline',
-          title: 'Intizomiy Ogohlantirish',
-          message: `${std?.fullName}: ${record.violationReason} (+${record.penaltyPoints} ball)`,
-          date: new Date().toISOString().replace('T', ' ').slice(0, 16),
-          isRead: false,
-          recipientRole: 'manager',
-        },
-        ...prev.notifications,
-      ],
+      notifications: appendUniqueNotification(prev.notifications, discNotif),
     }));
 
     addAudit('Intizomiy qayd kiritildi', 'Discipline', newRecord.id, undefined, `${record.penaltyPoints} ball`);
@@ -4405,12 +4453,79 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
   };
 
-  const markNotificationAsRead = (id: string) => {
-    setState((prev: typeof state) => ({
-      ...prev,
-      notifications: prev.notifications.map((n: NotificationItem) => (n.id === id ? { ...n, isRead: true } : n)),
-    }));
-  };
+  const markNotificationAsRead = useCallback((id: string) => {
+    setState((prev: typeof state) => {
+      const nextNotifications = sanitizeAndDedupeNotifications(prev.notifications).map(
+        (n: NotificationItem) => (n.id === id ? { ...n, isRead: true } : n)
+      );
+      const nextState = { ...prev, notifications: nextNotifications };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      } catch (e) {
+        console.error('Failed to persist notification read state', e);
+      }
+      return nextState;
+    });
+  }, []);
+
+  const markAllNotificationsAsRead = useCallback(() => {
+    setState((prev: typeof state) => {
+      const cleaned = sanitizeAndDedupeNotifications(prev.notifications);
+      const nextNotifications = cleaned.map((n: NotificationItem) => {
+        if (role === 'student') {
+          const belongsToStudent =
+            (activeStudentId && n.studentId === activeStudentId) ||
+            (n.recipientRole === 'student' && !n.studentId);
+          return belongsToStudent ? { ...n, isRead: true } : n;
+        }
+        return { ...n, isRead: true };
+      });
+      const nextState = { ...prev, notifications: nextNotifications };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      } catch (e) {
+        console.error('Failed to persist mark-all-read notifications', e);
+      }
+      return nextState;
+    });
+  }, [role, activeStudentId]);
+
+  const clearNotifications = useCallback(() => {
+    setState((prev: typeof state) => {
+      const cleaned = sanitizeAndDedupeNotifications(prev.notifications);
+      const nextNotifications =
+        role === 'student'
+          ? cleaned.filter((n: NotificationItem) => {
+              const belongsToStudent =
+                (activeStudentId && n.studentId === activeStudentId) ||
+                (n.recipientRole === 'student' && !n.studentId);
+              return !belongsToStudent;
+            })
+          : ([] as NotificationItem[]);
+      const nextState = { ...prev, notifications: nextNotifications };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      } catch (e) {
+        console.error('Failed to persist cleared notifications', e);
+      }
+      return nextState;
+    });
+  }, [role, activeStudentId]);
+
+  const deleteNotification = useCallback((id: string) => {
+    setState((prev: typeof state) => {
+      const nextNotifications = sanitizeAndDedupeNotifications(prev.notifications).filter(
+        (n: NotificationItem) => n.id !== id
+      );
+      const nextState = { ...prev, notifications: nextNotifications };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      } catch (e) {
+        console.error('Failed to persist notification deletion', e);
+      }
+      return nextState;
+    });
+  }, []);
 
   // ==========================================
   // ACCESS CONTROL & HIKVISION IMPLEMENTATIONS
@@ -4456,16 +4571,27 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
         updatedDiscipline = [newRecord, ...prev.disciplineRecords];
 
+        const curfewEventKey = `curfew:${response.student.id}:${response.logEvent.id}`;
         const notif: NotificationItem = {
-          id: `notif-curfew-${Date.now()}`,
+          id: `notif-curfew-${response.logEvent.id}`,
+          eventKey: curfewEventKey,
           title: `Kechki kirish qoidabuzarligi: ${response.student.fullName}`,
-          message: `Talaba komendantlik soatida (${accessPolicy.curfewStart}-${accessPolicy.curfewEnd}) ${targetTerminal.name} orqali kirdi. 10 jarima balli qayd etildi.`,
+          message: `Talaba komendantlik soatida (${accessPolicy.curfewStart}–${accessPolicy.curfewEnd}) ${targetTerminal.name} orqali kirdi. 10 jarima balli qayd etildi.`,
+          titleKey: 'notifications.event.curfewTitle',
+          messageKey: 'notifications.event.curfewMsg',
+          params: {
+            name: response.student.fullName,
+            start: accessPolicy.curfewStart,
+            end: accessPolicy.curfewEnd,
+            terminal: targetTerminal.name,
+          },
           type: 'discipline',
-          date: new Date().toISOString().slice(0, 16).replace('T', ' '),
+          date: new Date().toISOString(),
           isRead: false,
           recipientRole: 'security',
+          studentId: response.student.id,
         };
-        updatedNotifications = [notif, ...prev.notifications];
+        updatedNotifications = appendUniqueNotification(prev.notifications, notif);
       }
 
       return {
@@ -5259,6 +5385,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updateSettings,
       resetToDefaults,
       markNotificationAsRead,
+      markAllNotificationsAsRead,
+      clearNotifications,
+      deleteNotification,
       accessTerminals,
       accessLogs,
       accessPolicy,

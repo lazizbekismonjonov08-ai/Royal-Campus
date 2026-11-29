@@ -11,8 +11,15 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
+  Phone,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
+import { UzPhoneInput } from '../components/UzPhoneInput';
+import {
+  UZ_PHONE_PREFIX,
+  isUzPhoneEmpty,
+  isValidUzPhone,
+} from '../utils/maskUtils';
 import {
   verifyPasswordHash,
   resolveStaffRoleFromTitle,
@@ -65,9 +72,12 @@ export const S01_Login: React.FC<LoginProps> = ({
   const isStaffPortal = portalMode === 'staff';
 
   const [selectedStaffRole, setSelectedStaffRole] = useState<Exclude<Role, 'student'>>('owner');
+  const [loginInputMode, setLoginInputMode] = useState<'phone' | 'login'>(() =>
+    isStaffPortal ? 'login' : 'phone'
+  );
 
-  // Sign-In state (always starts empty; examples strictly as placeholders)
-  const [identifier, setIdentifier] = useState('');
+  // Sign-In state: Resident phone input is pre-filled with "+998 " as actual value
+  const [identifier, setIdentifier] = useState(() => (isStaffPortal ? '' : UZ_PHONE_PREFIX));
   const [password, setPassword] = useState('');
   const [showSignInPass, setShowSignInPass] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
@@ -75,18 +85,34 @@ export const S01_Login: React.FC<LoginProps> = ({
 
   // Reset form state when switching between public portal and #staff portal
   useEffect(() => {
-    setIdentifier('');
+    const nextMode = isStaffPortal ? 'login' : 'phone';
+    setLoginInputMode(nextMode);
+    setIdentifier(nextMode === 'phone' ? UZ_PHONE_PREFIX : '');
     setPassword('');
     setSignInError(null);
-  }, [portalMode]);
+  }, [portalMode, isStaffPortal]);
+
+  const handleSwitchInputMode = (nextMode: 'phone' | 'login') => {
+    if (nextMode === loginInputMode) return;
+    setLoginInputMode(nextMode);
+    setIdentifier(nextMode === 'phone' ? UZ_PHONE_PREFIX : '');
+    setSignInError(null);
+  };
 
   // Sign-In Handler
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSignInError(null);
 
+    const isPhoneMode = !isStaffPortal && loginInputMode === 'phone';
     const trimmedId = identifier.trim();
     const trimmedPassword = password.trim();
+
+    if (isPhoneMode && (isUzPhoneEmpty(identifier) || !isValidUzPhone(identifier))) {
+      setSignInError(t('login.errInvalidPhone'));
+      return;
+    }
+
     if (!trimmedId || !trimmedPassword) {
       setSignInError(t('login.errInvalidCredentials'));
       return;
@@ -295,25 +321,75 @@ export const S01_Login: React.FC<LoginProps> = ({
           </div>
         )}
 
+        {/* Resident Phone vs Staff/Owner Login mode toggle on public portal */}
+        {!isStaffPortal && (
+          <div className="mb-4 grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => handleSwitchInputMode('phone')}
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                loginInputMode === 'phone'
+                  ? 'bg-[#101C32] text-[#EAD096] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Phone className="w-3.5 h-3.5" />
+              <span>{t('login.tabResidentPhone')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchInputMode('login')}
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                loginInputMode === 'login'
+                  ? 'bg-[#101C32] text-[#EAD096] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{t('login.tabStaffOwner')}</span>
+            </button>
+          </div>
+        )}
+
         <form onSubmit={handleLogin} className="space-y-4">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              {t('login.phoneOrEmail')}
+              {!isStaffPortal && loginInputMode === 'phone'
+                ? t('login.phoneLabel')
+                : t('login.staffLoginLabel')}
             </label>
             <div className="relative">
-              <UserCheck className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
-              <input
-                type="text"
-                value={identifier}
-                onChange={(e) => {
-                  setIdentifier(e.target.value);
-                  if (signInError) setSignInError(null);
-                }}
-                placeholder={t('login.phonePlaceholder')}
-                required
-                autoComplete="username"
-                className="w-full pl-9 pr-3 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#C6A15B] focus:border-[#C6A15B] focus:bg-white"
-              />
+              {!isStaffPortal && loginInputMode === 'phone' ? (
+                <>
+                  <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+                  <UzPhoneInput
+                    required
+                    ariaLabel={t('login.phoneLabel')}
+                    value={identifier}
+                    onChange={(formatted) => {
+                      setIdentifier(formatted);
+                      if (signInError) setSignInError(null);
+                    }}
+                    className="w-full pl-9 pr-3 py-2.5 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-[#C6A15B] focus:border-[#C6A15B] focus:bg-white"
+                  />
+                </>
+              ) : (
+                <>
+                  <UserCheck className="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={identifier}
+                    onChange={(e) => {
+                      setIdentifier(e.target.value);
+                      if (signInError) setSignInError(null);
+                    }}
+                    placeholder={t('login.staffLoginPlaceholder')}
+                    required
+                    autoComplete="username"
+                    className="w-full pl-9 pr-3 py-2.5 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-xl placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#C6A15B] focus:border-[#C6A15B] focus:bg-white"
+                  />
+                </>
+              )}
             </div>
           </div>
 

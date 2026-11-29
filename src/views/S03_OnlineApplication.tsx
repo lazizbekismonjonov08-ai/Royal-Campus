@@ -5,8 +5,18 @@ import { RoomType, ROOM_TYPE_ORDER, ROOM_TYPE_CAPACITY, Application } from '../t
 import { CheckCircle2, Upload, Send, ArrowLeft, X, FileText, AlertCircle, Sun, Moon, Copy, Check, LogIn } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
 import { LanguageSwitcher } from '../components/LanguageSwitcher';
-import { formatPassportNumber, isValidPassportNumber, getPassportValidationError } from '../utils/maskUtils';
+import {
+  formatPassportNumber,
+  isValidPassportNumber,
+  getPassportValidationError,
+  UZ_PHONE_PREFIX,
+  formatUzPhoneInput,
+  isUzPhoneEmpty,
+  isValidUzPhone,
+  getNormalizedOptionalUzPhone,
+} from '../utils/maskUtils';
 import { BirthDateInput } from '../components/BirthDateInput';
+import { UzPhoneInput } from '../components/UzPhoneInput';
 import { ResidenceContractModal } from '../components/ResidenceContractModal';
 import { validateCalendarDate } from '../utils/dateValidation';
 
@@ -109,7 +119,7 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
   // Form text inputs
   const [formData, setFormData] = useState({
     fullName: '',
-    phone: '',
+    phone: UZ_PHONE_PREFIX,
     birthDate: '',
     passportNumber: '',
     university: '',
@@ -117,7 +127,7 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
     degreeLevel: 'Bakalavr',
     course: 1 as number | string,
     group: '',
-    parentPhone: '',
+    parentPhone: UZ_PHONE_PREFIX,
     permanentAddress: '',
   });
 
@@ -178,9 +188,6 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
   const [frontDoc, setFrontDoc] = useState<UploadedFileState>({ file: null, previewUrl: null, error: null });
   const [backDoc, setBackDoc] = useState<UploadedFileState>({ file: null, previewUrl: null, error: null });
 
-  // Regex patterns
-  const phoneRegex = /^\+998\s?\d{2}\s?\d{3}\s?\d{2}\s?\d{2}$/;
-
   // Validate form fields before submit
   const validateForm = (): boolean => {
     const newErrors: FormErrors = {};
@@ -192,17 +199,13 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
     }
 
     // Validate Student Phone (required: +998 XX XXX XX XX)
-    const cleanPhone = formData.phone.replace(/\s+/g, '');
-    if (!phoneRegex.test(formData.phone.trim()) && !/^\+998\d{9}$/.test(cleanPhone)) {
+    if (!isValidUzPhone(formData.phone)) {
       newErrors.phone = t('app.errPhone');
     }
 
-    // Validate Parent Phone only when provided (optional field)
-    if (formData.parentPhone.trim()) {
-      const cleanParentPhone = formData.parentPhone.replace(/\s+/g, '');
-      if (!phoneRegex.test(formData.parentPhone.trim()) && !/^\+998\d{9}$/.test(cleanParentPhone)) {
-        newErrors.parentPhone = t('app.errParentPhone');
-      }
+    // Validate Parent Phone only when digits were entered (untouched "+998 " is optional/empty)
+    if (!isUzPhoneEmpty(formData.parentPhone) && !isValidUzPhone(formData.parentPhone)) {
+      newErrors.parentPhone = t('app.errParentPhone');
     }
 
     // Validate Passport Series and Number strictly (XX1234567)
@@ -296,6 +299,8 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
 
     const createdApp = submitApplication({
       ...formData,
+      phone: formatUzPhoneInput(formData.phone),
+      parentPhone: getNormalizedOptionalUzPhone(formData.parentPhone),
       preferredRoomType,
       monthlyTariff: settings.roomTariffs[preferredRoomType],
       passportNumber: formData.passportNumber.trim(),
@@ -330,7 +335,7 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
   const liveContractStudentData = {
     fullName: formData.fullName,
     birthDate: formData.birthDate,
-    phone: formData.phone,
+    phone: isUzPhoneEmpty(formData.phone) ? '' : formData.phone,
     passportNumber: formData.passportNumber,
     university: formData.university,
     faculty: formData.faculty,
@@ -697,16 +702,15 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
                   {t('app.phone')}
                   {requiredStar}
                 </label>
-                <input
-                  type="text"
+                <UzPhoneInput
                   required
-                  placeholder="+998 90 999 88 77"
+                  ariaLabel={t('app.phone')}
                   value={formData.phone}
-                  onChange={(e) => {
-                    setFormData({ ...formData, phone: e.target.value });
+                  onChange={(formatted) => {
+                    setFormData({ ...formData, phone: formatted });
                     if (errors.phone) setErrors({ ...errors, phone: undefined });
                   }}
-                  className={`w-full px-3 py-2.5 border rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-[#C6A15B] ${
+                  className={`w-full px-3 py-2.5 border rounded-xl tabular-nums transition-colors focus:outline-none focus:ring-2 focus:ring-[#C6A15B] ${
                     errors.phone
                       ? isLight
                         ? 'border-rose-400 bg-rose-50/50 text-rose-900'
@@ -797,15 +801,14 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
 
               <div>
                 <label className={labelClass}>{t('app.parentPhone')}</label>
-                <input
-                  type="text"
-                  placeholder="+998 91 333 22 11"
+                <UzPhoneInput
+                  ariaLabel={t('app.parentPhone')}
                   value={formData.parentPhone}
-                  onChange={(e) => {
-                    setFormData({ ...formData, parentPhone: e.target.value });
+                  onChange={(formatted) => {
+                    setFormData({ ...formData, parentPhone: formatted });
                     if (errors.parentPhone) setErrors({ ...errors, parentPhone: undefined });
                   }}
-                  className={`w-full px-3 py-2.5 border rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-[#C6A15B] ${
+                  className={`w-full px-3 py-2.5 border rounded-xl tabular-nums transition-colors focus:outline-none focus:ring-2 focus:ring-[#C6A15B] ${
                     errors.parentPhone
                       ? isLight
                         ? 'border-rose-400 bg-rose-50/50 text-rose-900'

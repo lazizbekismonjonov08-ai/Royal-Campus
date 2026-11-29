@@ -11,9 +11,16 @@ import {
   Check,
   Menu,
   LogOut,
+  CheckCheck,
+  Trash2,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { LanguageSwitcher } from './LanguageSwitcher';
+import {
+  filterNotificationsForSession,
+  formatNotificationTimeLocal,
+  getNotificationDisplayText,
+} from '../utils/notificationUtils';
 
 interface HeaderProps {
   onSearchSelect?: (type: 'student' | 'room' | 'issue' | 'application', id: string) => void;
@@ -34,7 +41,20 @@ export const Header: React.FC<HeaderProps> = ({
   isStaffSession = false,
   onLogout,
 }) => {
-  const { role, setRole, activeStaffUser, notifications, markNotificationAsRead, students, rooms, issues, applications } = useDorm();
+  const {
+    role,
+    setRole,
+    activeStudentId,
+    activeStaffUser,
+    notifications,
+    markNotificationAsRead,
+    markAllNotificationsAsRead,
+    clearNotifications,
+    students,
+    rooms,
+    issues,
+    applications,
+  } = useDorm();
   const { t } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
   const [showMobileSearch, setShowMobileSearch] = useState(false);
@@ -73,7 +93,8 @@ export const Header: React.FC<HeaderProps> = ({
     };
   }, [showNotifs]);
 
-  const unreadNotifs = notifications.filter((n) => !n.isRead);
+  const visibleNotifs = filterNotificationsForSession(notifications, role, activeStudentId);
+  const unreadNotifs = visibleNotifs.filter((n) => !n.isRead);
 
   // Search results calculation
   const searchResults = (() => {
@@ -352,44 +373,109 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Notifications Popover */}
         <div ref={notifsRef} className="relative">
           <button
+            type="button"
             onClick={() => setShowNotifs(!showNotifs)}
             className="w-10 h-10 p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg relative transition-colors cursor-pointer flex items-center justify-center shrink-0"
             title={t('header.notifications')}
+            aria-label={t('header.notifications')}
           >
             <Bell className="w-4 h-4" />
             {unreadNotifs.length > 0 && (
-              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#C6A15B] ring-2 ring-white"></span>
+              <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#C6A15B] text-[#101C32] text-[10px] font-extrabold leading-none flex items-center justify-center ring-2 ring-white tabular-nums">
+                {unreadNotifs.length > 99 ? '99+' : unreadNotifs.length}
+              </span>
             )}
           </button>
           {showNotifs && (
-            <div className="fixed inset-x-2.5 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-11 w-auto sm:w-80 bg-white rounded-xl shadow-xl border border-slate-200 p-2 z-50 text-xs">
-              <div className="flex items-center justify-between px-2 py-1.5 border-b border-slate-100 mb-1">
-                <span className="font-bold text-[#101C32]">{t('header.notifications')}</span>
-                <span className="text-[10px] bg-[#101C32] px-2 py-0.5 rounded-full text-[#C6A15B] font-semibold">
-                  {t('header.newNotifs', { count: unreadNotifs.length })}
-                </span>
-              </div>
-              <div className="max-h-64 overflow-y-auto space-y-1">
-                {notifications.length === 0 ? (
-                  <p className="p-3 text-center text-slate-400 text-xs">{t('header.noNotifs')}</p>
-                ) : (
-                  notifications.slice(0, 6).map((n) => (
-                    <div
-                      key={n.id}
-                      onClick={() => markNotificationAsRead(n.id)}
-                      className={`p-2 rounded-lg cursor-pointer transition-colors ${
-                        !n.isRead ? 'bg-[#F7F5F0] border-l-2 border-[#C6A15B]' : 'hover:bg-slate-50'
-                      }`}
+            <div className="fixed inset-x-2.5 top-16 sm:absolute sm:inset-x-auto sm:right-0 sm:top-11 w-auto sm:w-96 bg-white rounded-xl shadow-xl border border-slate-200 p-2 z-50 text-xs">
+              <div className="flex items-center justify-between gap-2 px-2 py-1.5 border-b border-slate-100 mb-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-bold text-[#101C32] truncate">{t('header.notifications')}</span>
+                  {unreadNotifs.length > 0 && (
+                    <span className="text-[10px] bg-[#101C32] px-2 py-0.5 rounded-full text-[#C6A15B] font-semibold shrink-0 tabular-nums">
+                      {t('header.newNotifs', { count: unreadNotifs.length })}
+                    </span>
+                  )}
+                </div>
+                {visibleNotifs.length > 0 && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    {unreadNotifs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => markAllNotificationsAsRead()}
+                        title={t('notifications.markAllRead')}
+                        className="p-1 text-slate-500 hover:text-[#101C32] hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => clearNotifications()}
+                      title={t('notifications.clearAll')}
+                      className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors cursor-pointer"
                     >
-                      <div className="font-semibold text-slate-900 text-xs flex justify-between">
-                        <span>{n.title}</span>
-                        <span className="text-[10px] text-slate-400 font-normal">{n.date.slice(11, 16)}</span>
-                      </div>
-                      <p className="text-[11px] text-slate-600 mt-0.5">{n.message}</p>
-                    </div>
-                  ))
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
+              <div className="max-h-72 overflow-y-auto space-y-1">
+                {visibleNotifs.length === 0 ? (
+                  <p className="p-4 text-center text-slate-400 text-xs">{t('header.noNotifs')}</p>
+                ) : (
+                  visibleNotifs.slice(0, 8).map((n) => {
+                    const { title, message } = getNotificationDisplayText(n, t);
+                    const localTime = formatNotificationTimeLocal(n.date);
+                    return (
+                      <div
+                        key={n.id}
+                        onClick={() => markNotificationAsRead(n.id)}
+                        className={`p-2.5 rounded-lg cursor-pointer transition-colors ${
+                          !n.isRead ? 'bg-[#F7F5F0] border-l-2 border-[#C6A15B]' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="font-semibold text-slate-900 text-xs flex justify-between items-start gap-2">
+                          <span className="leading-snug">{title}</span>
+                          {localTime && (
+                            <span className="text-[10px] text-slate-500 font-medium tabular-nums shrink-0">
+                              {localTime}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">{message}</p>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              {role !== 'student' && (
+                <div className="mt-1.5 pt-1.5 border-t border-slate-100 flex items-center justify-between px-1">
+                  {unreadNotifs.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => markAllNotificationsAsRead()}
+                      className="text-[11px] font-semibold text-slate-600 hover:text-[#101C32] cursor-pointer"
+                    >
+                      {t('notifications.markAllRead')}
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">
+                      {visibleNotifs.length > 0 ? t('notifications.allRead') : ''}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView('S120_Notifications');
+                      setShowNotifs(false);
+                    }}
+                    className="text-[11px] font-bold text-[#9A7A38] hover:text-[#101C32] cursor-pointer"
+                  >
+                    {t('notifications.viewAll')}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
