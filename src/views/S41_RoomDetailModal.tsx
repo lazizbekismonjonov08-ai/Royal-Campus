@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useDorm } from '../context/DormContext';
 import { useI18n } from '../i18n/I18nContext';
-import { BedDouble, Plus, Check, Wrench } from 'lucide-react';
+import { BedDouble, Plus, Check, Wrench, AlertTriangle } from 'lucide-react';
 import { ModalHeader } from '../components/ModalHeader';
 import { useModalDismiss } from '../hooks/useModalDismiss';
 
@@ -18,9 +18,11 @@ export const S41_RoomDetailModal: React.FC<RoomDetailProps> = ({
   onOpenAssignModal,
   onSelectStudent,
 }) => {
-  const { rooms, students, releaseBed, updateBed, role } = useDorm() as any;
+  const { rooms, students, releaseBed, updateBed, role } = useDorm();
   const { t, formatCurrency, formatDate } = useI18n();
-  const room = rooms.find((r: any) => r.id === roomId);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyBedId, setBusyBedId] = useState<string | null>(null);
+  const room = rooms.find((r) => r.id === roomId);
 
   const { handleDismiss, handleBackdropClick } = useModalDismiss({
     onClose,
@@ -28,6 +30,30 @@ export const S41_RoomDetailModal: React.FC<RoomDetailProps> = ({
   });
 
   if (!room) return null;
+
+  const handleRelease = async (bedId: string) => {
+    if (busyBedId) return;
+    setActionError(null);
+    setBusyBedId(bedId);
+    try {
+      const res = await releaseBed(bedId);
+      if (!res.ok) setActionError(res.error);
+    } finally {
+      setBusyBedId(null);
+    }
+  };
+
+  const handleBedStatus = async (bedId: string, status: 'available' | 'maintenance') => {
+    if (busyBedId) return;
+    setActionError(null);
+    setBusyBedId(bedId);
+    try {
+      const res = await updateBed(room.id, bedId, { status });
+      if (!res.success && res.error) setActionError(res.error);
+    } finally {
+      setBusyBedId(null);
+    }
+  };
 
   const isRoomMaintenance = room.status === 'maintenance' || room.status === 'closed' || Boolean(room.isClosedForMaintenance);
   const occupiedCount = room.beds.filter((b: any) => b.status === 'occupied' || Boolean(b.studentId)).length;
@@ -76,6 +102,12 @@ export const S41_RoomDetailModal: React.FC<RoomDetailProps> = ({
 
         {/* Scrollable Modal Content */}
         <div className="overflow-y-auto flex-1 pr-0.5 space-y-4">
+          {actionError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="break-words">{actionError}</span>
+            </div>
+          )}
           {/* Occupancy summary */}
           <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs">
             <span>
@@ -185,16 +217,18 @@ export const S41_RoomDetailModal: React.FC<RoomDetailProps> = ({
                         {isOccupied ? (
                           <button
                             type="button"
-                            onClick={() => releaseBed(bed.id)}
-                            className="px-2.5 py-1.5 bg-white hover:bg-rose-100 text-rose-700 font-bold rounded-lg border border-rose-200 text-[11px] transition-colors cursor-pointer"
+                            disabled={busyBedId === bed.id}
+                            onClick={() => void handleRelease(bed.id)}
+                            className="px-2.5 py-1.5 bg-white hover:bg-rose-100 disabled:opacity-50 text-rose-700 font-bold rounded-lg border border-rose-200 text-[11px] transition-colors cursor-pointer"
                           >
-                            {t('rooms.releaseBedBtn')}
+                            {busyBedId === bed.id ? '...' : t('rooms.releaseBedBtn')}
                           </button>
                         ) : isMaintenance ? (
                           <button
                             type="button"
-                            onClick={() => updateBed(room.id, bed.id, { status: 'available' })}
-                            className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold rounded-lg border border-amber-300 text-[11px] transition-colors cursor-pointer flex items-center gap-1"
+                            disabled={busyBedId === bed.id}
+                            onClick={() => void handleBedStatus(bed.id, 'available')}
+                            className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-50 text-amber-900 font-bold rounded-lg border border-amber-300 text-[11px] transition-colors cursor-pointer flex items-center gap-1"
                           >
                             <Check className="w-3.5 h-3.5" />
                             {t('rooms.markReady')}
@@ -203,8 +237,9 @@ export const S41_RoomDetailModal: React.FC<RoomDetailProps> = ({
                           <>
                             <button
                               type="button"
-                              onClick={() => updateBed(room.id, bed.id, { status: 'maintenance' })}
-                              className="px-2.5 py-1.5 bg-white hover:bg-amber-50 text-amber-700 font-bold rounded-lg border border-amber-200 text-[11px] transition-colors cursor-pointer flex items-center gap-1"
+                              disabled={busyBedId === bed.id}
+                              onClick={() => void handleBedStatus(bed.id, 'maintenance')}
+                              className="px-2.5 py-1.5 bg-white hover:bg-amber-50 disabled:opacity-50 text-amber-700 font-bold rounded-lg border border-amber-200 text-[11px] transition-colors cursor-pointer flex items-center gap-1"
                               title={t('rooms.markMaintenance')}
                             >
                               <Wrench className="w-3.5 h-3.5" />

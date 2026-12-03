@@ -14,7 +14,11 @@ import {
 } from 'recharts';
 import { useDorm } from '../context/DormContext';
 import { useI18n } from '../i18n/I18nContext';
-import { extractDatePart } from '../utils/billingUtils';
+import {
+  computeStudentBillingSummary,
+  extractDatePart,
+  findLinkedApplication,
+} from '../utils/billingUtils';
 import {
   BedDouble,
   TrendingUp,
@@ -45,7 +49,7 @@ export const S10_AdminDashboard: React.FC<AdminDashboardProps> = ({
   onSelectStudent,
   onOpenAddPaymentModal,
 }) => {
-  const { stats, applications, issues, students, rooms, payments, setRoomFilter, contracts, role, activeStaffUser, staffUsers, resetAllBedsToAvailable } = useDorm();
+  const { stats, applications, issues, students, rooms, payments, settings, billingLedgers, setRoomFilter, contracts, role, activeStaffUser, staffUsers, resetAllBedsToAvailable } = useDorm();
   const { t, formatCurrency, formatNumber, formatPercent } = useI18n();
 
   const handleRoomFilterClick = (filterType: string) => {
@@ -57,7 +61,24 @@ export const S10_AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const newApps = applications.filter((a) => a.status === 'new' || a.status === 'under_review');
   const openIssues = issues.filter((i) => i.status === 'open' || i.status === 'in_progress');
-  const overdueStudents = students.filter((s) => s.debtAmount > 0);
+  const overdueStudents = useMemo(() => {
+    return students.filter((s) => {
+      if (s.status === 'deleted_pending_purge') return false;
+      const linkedApp = findLinkedApplication(s, applications);
+      const activeCnt = contracts.find((c) => c.studentId === s.id && c.status === 'active');
+      const summary = computeStudentBillingSummary({
+        entityId: s.id,
+        student: s,
+        application: linkedApp,
+        contract: activeCnt,
+        rooms,
+        settings,
+        payments,
+        ledger: billingLedgers[s.id],
+      });
+      return summary.remainingBalance > 0;
+    });
+  }, [students, applications, contracts, rooms, settings, payments, billingLedgers]);
 
   const setActiveView = (view: string) => onNavigate(view);
   const [showFullTasks, setShowFullTasks] = useState(false);
@@ -757,9 +778,10 @@ export const S10_AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  resetAllBedsToAvailable();
+                onClick={async () => {
+                  const res = await resetAllBedsToAvailable();
                   setConfirmResetBeds(false);
+                  if (!res.ok) return;
                   setResetFeedback(t('rooms.resetAllBedsSuccess'));
                   window.setTimeout(() => setResetFeedback(null), 4000);
                 }}

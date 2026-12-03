@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { DormProvider, useDorm } from './context/DormContext';
-import { I18nProvider } from './i18n/I18nContext';
+import { I18nProvider, useI18n } from './i18n/I18nContext';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { TelegramBotWidget } from './components/TelegramBotWidget';
@@ -64,7 +65,11 @@ const MainAppContent: React.FC = () => {
     staffUsers,
     isLoadingData,
     hasSyncedSupabase,
+    syncError,
+    clearSyncError,
+    refreshFromSupabase,
   } = useDorm();
+  const { t } = useI18n();
 
   // Synchronously read saved session, view, and URL hash on the very first render (never flashes Home)
   const [initialBoot] = useState(() => {
@@ -562,6 +567,39 @@ const MainAppContent: React.FC = () => {
 
         {/* Main Content Area */}
         <main className="flex-1 overflow-x-hidden min-h-[calc(100vh-4rem)] pb-32 sm:pb-20 w-full max-w-full min-w-0">
+          {syncError && (
+            <div
+              role="alert"
+              className="mx-4 md:mx-6 mt-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-extrabold text-rose-900">{t('sync.errorTitle')}</div>
+                  <div className="text-rose-800 break-words mt-0.5">{syncError}</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void refreshFromSupabase()}
+                  disabled={isLoadingData}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingData ? 'animate-spin' : ''}`} />
+                  <span>{t('sync.retry')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={clearSyncError}
+                  aria-label={t('common.close')}
+                  className="p-1.5 rounded-xl bg-white hover:bg-rose-100 border border-rose-200 text-rose-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
           {renderCurrentView()}
         </main>
       </div>

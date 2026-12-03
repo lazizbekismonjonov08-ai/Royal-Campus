@@ -86,6 +86,8 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
   const [copiedId, setCopiedId] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [showContractModal, setShowContractModal] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Sync theme with Landing Page preference and allow in-view toggling
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -292,23 +294,34 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
     setDocState({ file: null, previewUrl: null, error: null });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setSubmitError(null);
 
     if (!validateForm() || !preferredRoomType) return;
 
-    const createdApp = submitApplication({
-      ...formData,
-      phone: formatUzPhoneInput(formData.phone),
-      parentPhone: getNormalizedOptionalUzPhone(formData.parentPhone),
-      preferredRoomType,
-      monthlyTariff: settings.roomTariffs[preferredRoomType],
-      passportNumber: formData.passportNumber.trim(),
-      passportFrontUrl: frontDoc.previewUrl || undefined,
-      passportBackUrl: backDoc.previewUrl || undefined,
-    });
-    setSubmittedApp(createdApp);
-    setSubmitted(true);
+    setIsSubmitting(true);
+    try {
+      const res = await submitApplication({
+        ...formData,
+        phone: formatUzPhoneInput(formData.phone),
+        parentPhone: getNormalizedOptionalUzPhone(formData.parentPhone),
+        preferredRoomType,
+        monthlyTariff: settings.roomTariffs[preferredRoomType],
+        passportNumber: formData.passportNumber.trim(),
+        passportFrontUrl: frontDoc.previewUrl || undefined,
+        passportBackUrl: backDoc.previewUrl || undefined,
+      });
+      if (!res.ok || !res.data) {
+        setSubmitError(res.ok ? t('sync.errorTitle') : res.error);
+        return;
+      }
+      setSubmittedApp(res.data);
+      setSubmitted(true);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleCopyApplicationId = () => {
@@ -1043,10 +1056,24 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
             )}
           </div>
 
+          {submitError && (
+            <div
+              role="alert"
+              className={`p-3.5 rounded-xl border text-xs font-semibold flex items-start gap-2 ${
+                isLight
+                  ? 'bg-rose-50 border-rose-300 text-rose-800'
+                  : 'bg-rose-950/50 border-rose-500/60 text-rose-200'
+              }`}
+            >
+              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <span className="break-words">{submitError}</span>
+            </div>
+          )}
+
           {/* Submit */}
           <button
             type="submit"
-            disabled={!agreedToTerms}
+            disabled={!agreedToTerms || isSubmitting}
             className={`w-full py-3.5 font-bold text-xs sm:text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 mt-4 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
               isLight
                 ? 'bg-[#101C32] hover:bg-[#1A2D4F] border border-[#C6A15B]/50 text-[#EAD096] hover:text-white'
@@ -1054,7 +1081,7 @@ export const S03_OnlineApplication: React.FC<PublicAppProps> = ({
             }`}
           >
             <Send className={`w-4 h-4 ${isLight ? 'text-[#C6A15B]' : 'text-[#0A101D]'}`} />
-            <span>{t('app.submitBtn')}</span>
+            <span>{isSubmitting ? '...' : t('app.submitBtn')}</span>
           </button>
         </form>
       </div>

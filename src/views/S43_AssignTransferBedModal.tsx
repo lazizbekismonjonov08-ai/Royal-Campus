@@ -47,11 +47,13 @@ import {
   ACADEMIC_BILLING_MONTHS,
   addMonthsToDateStr,
   ensureDateTimeValue,
+  formatAmountDigits,
   getCurrentBillingPeriod,
   getCurrentLocalDateTime,
   normalizeSelectableMethod,
   safeAmount,
 } from '../utils/billingUtils';
+import { AmountInput } from '../components/AmountInput';
 
 interface AssignModalProps {
   initialStudentId?: string;
@@ -120,6 +122,7 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
   const [paidUntilManual, setPaidUntilManual] = useState<boolean>(false);
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [billingValidationError, setBillingValidationError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Search input state
   const [searchQuery, setSearchQuery] = useState('');
@@ -419,15 +422,24 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
 
   // Final confirmation
   const handleConfirmAssignment = async () => {
-    if (!selectedStudentId || !selectedRoomId || !selectedBedId) return;
+    if (!selectedStudentId || !selectedRoomId || !selectedBedId || isSubmitting) return;
     setBillingValidationError(null);
 
     if (isTransfer) {
-      transferBed(selectedStudentId, selectedRoomId, selectedBedId);
-      setIsConfirmed(true);
-      window.setTimeout(() => {
-        onClose();
-      }, 1200);
+      setIsSubmitting(true);
+      try {
+        const res = await transferBed(selectedStudentId, selectedRoomId, selectedBedId);
+        if (!res.ok) {
+          setBillingValidationError(res.error);
+          return;
+        }
+        setIsConfirmed(true);
+        window.setTimeout(() => {
+          onClose();
+        }, 1200);
+      } finally {
+        setIsSubmitting(false);
+      }
       return;
     }
 
@@ -459,17 +471,27 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
       notes: paymentNotes.trim() || undefined,
     };
 
-    const credResult = await assignBed(
-      selectedStudentId,
-      selectedRoomId,
-      selectedBedId,
-      initialBilling
-    );
-    if (credResult) {
-      setAssignedCredentials(credResult);
+    setIsSubmitting(true);
+    try {
+      const credResult = await assignBed(
+        selectedStudentId,
+        selectedRoomId,
+        selectedBedId,
+        initialBilling
+      );
+      if (!credResult.ok) {
+        setBillingValidationError(credResult.error);
+        return;
+      }
+      setAssignedCredentials({
+        tempLogin: credResult.tempLogin,
+        tempPassword: credResult.tempPassword,
+        roomNumber: credResult.roomNumber,
+        bedLabel: credResult.bedLabel,
+      });
       setIsConfirmed(true);
-    } else {
-      setIsConfirmed(true);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -1576,13 +1598,10 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
                             <label className="block text-[11px] font-bold text-slate-700 mb-1">
                               {t('billing.rateOverrideLabel')}
                             </label>
-                            <input
-                              type="number"
-                              min={0}
-                              step={50000}
+                            <AmountInput
                               value={monthlyRateOverrideInput}
-                              onChange={(e) => setMonthlyRateOverrideInput(e.target.value)}
-                              placeholder={String(defaultRoomTariff)}
+                              onChange={(cleanDigits) => setMonthlyRateOverrideInput(cleanDigits)}
+                              placeholder={formatAmountDigits(defaultRoomTariff) || '0'}
                               className="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#C6A15B]"
                             />
                           </div>
@@ -1664,14 +1683,13 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
                               <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                                 {t('students.modal.partialAmountLabel')}
                               </label>
-                              <input
-                                type="number"
-                                min={1}
-                                max={expectedTotalForDuration}
-                                step={50000}
+                              <AmountInput
                                 value={monthPartialInput}
-                                onChange={(e) => setMonthPartialInput(e.target.value)}
-                                placeholder={String(Math.round(expectedTotalForDuration / 2))}
+                                onChange={(cleanDigits) => {
+                                  setBillingValidationError(null);
+                                  setMonthPartialInput(cleanDigits);
+                                }}
+                                placeholder="0"
                                 className="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 tabular-nums"
                               />
                             </div>
@@ -1809,14 +1827,22 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
               )}
             </div>
 
+            {billingValidationError && (
+              <div className="mb-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold flex items-center gap-2 text-xs">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="break-words">{billingValidationError}</span>
+              </div>
+            )}
+
             {/* Bottom Actions Footer */}
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 mt-auto">
               <div>
                 {currentStep > 1 && (
                   <button
                     type="button"
+                    disabled={isSubmitting}
                     onClick={() => setCurrentStep((prev) => (prev - 1) as Step)}
-                    className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer text-xs"
+                    className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer text-xs"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     <span>{t('assign.back')}</span>
@@ -1827,8 +1853,9 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={handleDismiss}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors cursor-pointer text-xs"
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold rounded-xl transition-colors cursor-pointer text-xs"
                 >
                   {t('common.cancel')}
                 </button>
@@ -1852,13 +1879,15 @@ export const S43_AssignTransferBedModal: React.FC<AssignModalProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={handleConfirmAssignment}
-                    disabled={!selectedStudentId || !selectedRoomId || !selectedBedId}
+                    onClick={() => void handleConfirmAssignment()}
+                    disabled={!selectedStudentId || !selectedRoomId || !selectedBedId || isSubmitting}
                     className="px-5 py-2.5 bg-[#101C32] hover:bg-[#1A2D4F] border border-[#C6A15B] text-[#C6A15B] hover:text-white font-black rounded-xl disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-all flex items-center gap-2 cursor-pointer text-xs"
                   >
                     <Check className="w-4 h-4 text-[#C6A15B]" />
                     <span>
-                      {isTransfer
+                      {isSubmitting
+                        ? '...'
+                        : isTransfer
                         ? t('assign.transferConfirmBtn') || 'Ko‘chirishni tasdiqlash'
                         : t('assign.confirmBtn') || 'Joylashtirishni tasdiqlash'}
                     </span>

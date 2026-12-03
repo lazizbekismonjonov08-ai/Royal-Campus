@@ -797,9 +797,13 @@ export const S40_FloorsAndRooms: React.FC<FloorsProps> = ({ onSelectRoom }) => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          resetAllBedsToAvailable();
+                        onClick={async () => {
+                          const res = await resetAllBedsToAvailable();
                           setConfirmResetAllBeds(false);
+                          if (!res.ok) {
+                            showFeedback('error', res.error);
+                            return;
+                          }
                           showFeedback('success', t('rooms.resetAllBedsSuccess'));
                         }}
                         className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer"
@@ -916,8 +920,8 @@ export const S40_FloorsAndRooms: React.FC<FloorsProps> = ({ onSelectRoom }) => {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      const res = deleteRoom(room.id);
+                                    onClick={async () => {
+                                      const res = await deleteRoom(room.id);
                                       setConfirmDeleteRoomId(null);
                                       if (!res.success && res.error) {
                                         showFeedback('error', res.error);

@@ -29,7 +29,6 @@ import {
   computeStudentBillingSummary,
   findLinkedApplication,
   formatShortDateDisplay,
-  isMonthlyPaymentRecord,
 } from '../utils/billingUtils';
 
 interface StudentsListProps {
@@ -58,15 +57,17 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
   const { t, formatCurrency, formatDate } = useI18n();
   const [search, setSearch] = useState('');
   const [floorFilter, setFloorFilter] = useState<number | 'all'>('all');
-  const [statusFilter, setStatusFilter] = useState<string>('active');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
   const [paymentFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'deadline' | 'overdue' | 'name'>('deadline');
   const [currentPage, setCurrentPage] = useState(1);
+  const [itemsPerPage, setItemsPerPage] = useState<number>(25);
   const [confirmDeleteStudent, setConfirmDeleteStudent] = useState<Student | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [deleteToast, setDeleteToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
-  const ITEMS_PER_PAGE = 10;
   const canManageCredentials = role !== 'security' && role !== 'student';
 
   const handleCopyPassword = (value: string, key: string) => {
@@ -82,12 +83,15 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
 
   const handleResetPassword = async (std: Student) => {
     if (!canManageCredentials || resettingId === std.id) return;
+    setActionError(null);
     setResettingId(std.id);
     try {
       const res = await resetResidentTempPassword(std.id);
       if (res.success && res.tempPassword) {
         setDeleteToast(`${std.fullName} — ${t('students.passwordResetToast', { password: res.tempPassword })}`);
         window.setTimeout(() => setDeleteToast(null), 4500);
+      } else if (!res.success) {
+        setActionError(res.errorMessage || t('sync.errorTitle'));
       }
     } finally {
       setResettingId(null);
@@ -105,13 +109,16 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
       if (search.trim()) {
         const q = search.toLowerCase();
         const qClean = q.replace(/\s+/g, '');
-        const matchName = s.fullName.toLowerCase().includes(q);
+        const fullNameLower = (s.fullName || '').toLowerCase();
+        const passLower = (s.passportNumber || '').toLowerCase();
+        const phoneStr = s.phone || '';
+        const matchName = fullNameLower.includes(q);
         const matchPass =
-          s.passportNumber.toLowerCase().includes(q) ||
-          s.passportNumber.replace(/\s+/g, '').toLowerCase().includes(qClean);
-        const matchPhone = s.phone && (s.phone.includes(q) || s.phone.replace(/\s+/g, '').includes(qClean));
-        const matchUniv = s.university && s.university.toLowerCase().includes(q);
-        const matchGroup = s.group && s.group.toLowerCase().includes(q);
+          passLower.includes(q) ||
+          passLower.replace(/\s+/g, '').includes(qClean);
+        const matchPhone = Boolean(phoneStr) && (phoneStr.includes(q) || phoneStr.replace(/\s+/g, '').includes(qClean));
+        const matchUniv = Boolean(s.university) && s.university.toLowerCase().includes(q);
+        const matchGroup = Boolean(s.group) && s.group.toLowerCase().includes(q);
         return matchName || matchPass || matchPhone || matchUniv || matchGroup;
       }
 
@@ -121,7 +128,6 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
 
   // Precompute unified billing summary + expiry info per student
   const studentBillingMap = useMemo(() => {
-    const monthlyPayments = payments.filter(isMonthlyPaymentRecord);
     const map = new Map<
       string,
       {
@@ -140,7 +146,7 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
         contract: activeCnt,
         rooms,
         settings,
-        payments: monthlyPayments,
+        payments,
         ledger: billingLedgers[s.id],
       });
       const expiry = computePaymentExpiryInfo(summary.paidUntilDate);
@@ -165,29 +171,39 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
     return { sortRank, sortDays, remainingBalance };
   };
 
-  // Filtered & sorted student list
+  // Filtered & sorted student list (never hides a resident because of pending/missing room or bed)
   const sortedAndFilteredStudents = useMemo(() => {
     const filtered = students.filter((s) => {
       if (search.trim()) {
         const q = search.toLowerCase();
         const qClean = q.replace(/\s+/g, '');
-        const matchName = s.fullName.toLowerCase().includes(q);
+        const fullNameLower = (s.fullName || '').toLowerCase();
+        const passLower = (s.passportNumber || '').toLowerCase();
+        const roomLower = (s.roomNumber || '').toLowerCase();
+        const phoneStr = s.phone || '';
+        const matchName = fullNameLower.includes(q);
         const matchPass =
-          s.passportNumber.toLowerCase().includes(q) ||
-          s.passportNumber.replace(/\s+/g, '').toLowerCase().includes(qClean);
+          passLower.includes(q) ||
+          passLower.replace(/\s+/g, '').includes(qClean);
         const matchRoom =
-          (s.roomNumber && s.roomNumber.toLowerCase().includes(q)) ||
+          (roomLower && roomLower.includes(q)) ||
           (s.bedNumber && String(s.bedNumber).includes(q));
         const matchPhone =
-          s.phone &&
-          (s.phone.includes(q) || s.phone.replace(/\s+/g, '').includes(qClean));
-        const matchUniv = s.university && s.university.toLowerCase().includes(q);
-        const matchGroup = s.group && s.group.toLowerCase().includes(q);
+          Boolean(phoneStr) &&
+          (phoneStr.includes(q) || phoneStr.replace(/\s+/g, '').includes(qClean));
+        const matchUniv = Boolean(s.university) && s.university.toLowerCase().includes(q);
+        const matchGroup = Boolean(s.group) && s.group.toLowerCase().includes(q);
         if (!matchName && !matchPass && !matchRoom && !matchPhone && !matchUniv && !matchGroup) return false;
       }
 
       if (floorFilter !== 'all' && s.floor !== floorFilter) return false;
-      if (statusFilter !== 'all' && s.status !== statusFilter) return false;
+      if (statusFilter === 'all') {
+        if (s.status === 'deleted_pending_purge') return false;
+      } else if (statusFilter === 'active') {
+        if (s.status !== 'active' && s.status !== 'applicant') return false;
+      } else if (s.status !== statusFilter) {
+        return false;
+      }
 
       const billing = studentBillingMap.get(s.id);
       const balance = billing?.summary.remainingBalance ?? s.debtAmount ?? 0;
@@ -199,7 +215,7 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
 
     return filtered.sort((a, b) => {
       if (sortBy === 'name') {
-        return a.fullName.localeCompare(b.fullName);
+        return (a.fullName || '').localeCompare(b.fullName || '');
       }
       const sortA = getStudentSortInfo(a);
       const sortB = getStudentSortInfo(b);
@@ -212,26 +228,37 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
       if (sortA.sortDays !== sortB.sortDays) {
         return sortA.sortDays - sortB.sortDays;
       }
-      return a.fullName.localeCompare(b.fullName);
+      return (a.fullName || '').localeCompare(b.fullName || '');
     });
   }, [students, studentBillingMap, search, floorFilter, statusFilter, paymentFilter, sortBy]);
 
   // Pagination calculation
-  const totalPages = Math.ceil(sortedAndFilteredStudents.length / ITEMS_PER_PAGE) || 1;
+  const totalPages = Math.ceil(sortedAndFilteredStudents.length / itemsPerPage) || 1;
   const safePage = Math.min(currentPage, totalPages);
 
   const paginatedStudents = useMemo(() => {
-    const startIndex = (safePage - 1) * ITEMS_PER_PAGE;
-    return sortedAndFilteredStudents.slice(startIndex, startIndex + ITEMS_PER_PAGE);
-  }, [sortedAndFilteredStudents, safePage]);
+    const startIndex = (safePage - 1) * itemsPerPage;
+    return sortedAndFilteredStudents.slice(startIndex, startIndex + itemsPerPage);
+  }, [sortedAndFilteredStudents, safePage, itemsPerPage]);
 
-  const handleConfirmDeleteResident = () => {
-    if (!confirmDeleteStudent) return;
+  const handleConfirmDeleteResident = async () => {
+    if (!confirmDeleteStudent || isDeleting) return;
     const deletedName = confirmDeleteStudent.fullName;
-    deleteStudent(confirmDeleteStudent.id);
-    setConfirmDeleteStudent(null);
-    setDeleteToast(t('students.deletedToast', { name: deletedName }));
-    window.setTimeout(() => setDeleteToast(null), 4000);
+    setActionError(null);
+    setIsDeleting(true);
+    try {
+      const res = await deleteStudent(confirmDeleteStudent.id);
+      if (!res.ok) {
+        setActionError(res.error);
+        setConfirmDeleteStudent(null);
+        return;
+      }
+      setConfirmDeleteStudent(null);
+      setDeleteToast(t('students.deletedToast', { name: deletedName }));
+      window.setTimeout(() => setDeleteToast(null), 4000);
+    } finally {
+      setIsDeleting(false);
+    }
   };
 
   return (
@@ -240,6 +267,21 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
         <div className="fixed top-5 right-5 z-50 bg-[#101C32] text-white text-xs px-4 py-2.5 rounded-xl shadow-2xl border border-[#C6A15B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="font-semibold">{deleteToast}</span>
+        </div>
+      )}
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="break-words">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="p-1 rounded-lg hover:bg-rose-100 text-rose-600 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
       {/* Header */}
@@ -630,8 +672,12 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
                               )}
                             </span>
                             <span className="text-[10px] text-slate-500 block">
-                              {std.floor}-{t('common.floor')}
-                              {std.roomType ? ` · ${t(`rooms.${std.roomType}`)}` : ''}
+                              {typeof std.floor === 'number' && std.floor > 0
+                                ? `${std.floor}-${t('common.floor')}`
+                                : ''}
+                              {std.roomType
+                                ? `${typeof std.floor === 'number' && std.floor > 0 ? ' · ' : ''}${t(`rooms.${std.roomType}`)}`
+                                : ''}
                             </span>
                           </div>
                         ) : (
@@ -715,10 +761,28 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
         {/* Pagination Controller */}
         {sortedAndFilteredStudents.length > 0 && (
           <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
-            <span>
-              {t('common.total')}: <strong className="text-slate-900">{sortedAndFilteredStudents.length}</strong> {t('nav.students').toLowerCase()} (
-              {safePage} / {totalPages} {t('common.page')})
-            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              <span>
+                {t('common.total')}: <strong className="text-slate-900">{sortedAndFilteredStudents.length}</strong> {t('nav.students').toLowerCase()} (
+                {safePage} / {totalPages} {t('common.page')})
+              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <label className="text-slate-500">{t('students.perPage')}:</label>
+                <select
+                  value={itemsPerPage}
+                  onChange={(e) => {
+                    setItemsPerPage(Number(e.target.value));
+                    setCurrentPage(1);
+                  }}
+                  className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#C6A15B]"
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+              </div>
+            </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -804,8 +868,10 @@ export const S20_StudentsList: React.FC<StudentsListProps> = ({
         }
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
-        onConfirm={handleConfirmDeleteResident}
-        onCancel={() => setConfirmDeleteStudent(null)}
+        onConfirm={() => void handleConfirmDeleteResident()}
+        onCancel={() => {
+          if (!isDeleting) setConfirmDeleteStudent(null);
+        }}
       />
     </div>
   );

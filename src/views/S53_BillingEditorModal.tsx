@@ -13,13 +13,15 @@ import {
   computeStudentBillingSummary,
   ensureDateTimeValue,
   findLinkedApplication,
+  formatAmountDigits,
   formatShortDateDisplay,
   getCurrentLocalDateTime,
   normalizeSelectableMethod,
-  safeAmount,
+  parseAmountDigits,
 } from '../utils/billingUtils';
 import { PaymentExpiryBadge } from '../components/PaymentExpiryBadge';
 import { DatePickerDDMMYYYY } from '../components/DatePickerDDMMYYYY';
+import { AmountInput } from '../components/AmountInput';
 import { ModalHeader } from '../components/ModalHeader';
 import { useModalDismiss } from '../hooks/useModalDismiss';
 import { CreditCard, Save, CheckCircle2, Clock, AlertTriangle } from 'lucide-react';
@@ -95,9 +97,11 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
     const existing = billingLedgers[entityId]?.monthlyRateOverride;
     return existing && existing > 0 ? String(existing) : '';
   });
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const parsedOverride =
-    monthlyRateOverrideInput.trim() !== '' ? safeAmount(monthlyRateOverrideInput, 0) : 0;
+    monthlyRateOverrideInput.trim() !== '' ? parseAmountDigits(monthlyRateOverrideInput) : 0;
 
   const previewSummary = useMemo(
     () =>
@@ -174,7 +178,7 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
   };
 
   const handleMonthPaidAmountChange = (period: string, valueStr: string) => {
-    const num = safeAmount(valueStr === '' ? 0 : Number(valueStr), 0);
+    const num = parseAmountDigits(valueStr);
     const rate = previewSummary.monthlyRate;
     setMonthsState((prev) => {
       const existing = prev[period] || { period, status: 'pending', paidAmount: 0 };
@@ -239,15 +243,26 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
     });
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateStudentBillingLedger(entityId, {
-      monthlyRateOverride: parsedOverride > 0 ? parsedOverride : undefined,
-      paidUntil: previewSummary.paidUntilDate,
-      months: monthsState,
-    });
-    onSaved?.();
-    onClose();
+    if (isSaving) return;
+    setSaveError(null);
+    setIsSaving(true);
+    try {
+      const res = await updateStudentBillingLedger(entityId, {
+        monthlyRateOverride: parsedOverride > 0 ? parsedOverride : undefined,
+        paidUntil: previewSummary.paidUntilDate,
+        months: monthsState,
+      });
+      if (!res.ok) {
+        setSaveError(res.error);
+        return;
+      }
+      onSaved?.();
+      onClose();
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const getMonthLabel = (m: (typeof ACADEMIC_BILLING_MONTHS)[number]) => {
@@ -286,6 +301,12 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
 
         <form onSubmit={handleSave} className="flex flex-col flex-1 min-h-0">
           <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5 text-xs">
+            {saveError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span className="break-words">{saveError}</span>
+              </div>
+            )}
             {/* Live Summary Bar */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
@@ -334,7 +355,9 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
                     previewSummary.remainingBalance > 0 ? 'text-rose-700' : 'text-emerald-700'
                   }`}
                 >
-                  {formatCurrency(previewSummary.remainingBalance)}
+                  {previewSummary.remainingBalance > 0
+                    ? formatCurrency(previewSummary.remainingBalance)
+                    : t('student.noDebt')}
                 </span>
               </div>
             </div>
@@ -347,13 +370,10 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
                 </h3>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
                   <span>{t('billing.rateOverrideLabel')}:</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={50000}
+                  <AmountInput
                     value={monthlyRateOverrideInput}
-                    onChange={(e) => setMonthlyRateOverrideInput(e.target.value)}
-                    placeholder={String(previewSummary.defaultRoomRate)}
+                    onChange={(cleanDigits) => setMonthlyRateOverrideInput(cleanDigits)}
+                    placeholder={formatAmountDigits(previewSummary.defaultRoomRate) || '0'}
                     className="w-28 px-2.5 py-1 bg-white border border-slate-200 rounded-lg font-bold text-slate-900 tabular-nums"
                   />
                   {parsedOverride > 0 && (
@@ -438,13 +458,11 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
                           </td>
 
                           <td className="p-2.5">
-                            <input
-                              type="number"
-                              min={0}
-                              step={50000}
-                              value={entry.paidAmount}
-                              onChange={(e) => handleMonthPaidAmountChange(mMeta.period, e.target.value)}
-                              className="w-24 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg font-bold text-slate-900 tabular-nums"
+                            <AmountInput
+                              value={entry.paidAmount > 0 ? String(entry.paidAmount) : ''}
+                              onChange={(cleanDigits) => handleMonthPaidAmountChange(mMeta.period, cleanDigits)}
+                              placeholder="0"
+                              className="w-28 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg font-bold text-slate-900 tabular-nums"
                             />
                           </td>
 
@@ -530,10 +548,12 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
                 {t('billing.remainingBalance')}:{' '}
                 <strong
                   className={
-                    previewSummary.remainingBalance > 0 ? 'text-rose-600' : 'text-emerald-700'
+                    previewSummary.remainingBalance > 0 ? 'text-rose-600 tabular-nums' : 'text-emerald-700'
                   }
                 >
-                  {formatCurrency(previewSummary.remainingBalance)}
+                  {previewSummary.remainingBalance > 0
+                    ? formatCurrency(previewSummary.remainingBalance)
+                    : t('student.noDebt')}
                 </strong>
               </span>
             </div>
@@ -541,17 +561,19 @@ export const S53_BillingEditorModal: React.FC<BillingEditorModalProps> = ({
             <div className="flex items-center gap-2 ml-auto">
               <button
                 type="button"
+                disabled={isSaving}
                 onClick={onClose}
-                className="px-4 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-xs rounded-xl transition-colors cursor-pointer"
+                className="px-4 py-2 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-200 font-bold text-xs rounded-xl transition-colors cursor-pointer"
               >
                 {t('common.cancel')}
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
+                disabled={isSaving}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                {t('common.save')}
+                {isSaving ? '...' : t('common.save')}
               </button>
             </div>
           </div>

@@ -7,16 +7,20 @@ import {
   computeStudentBillingSummary,
   ensureDateTimeValue,
   findLinkedApplication,
+  formatAmountDigits,
   formatShortDateDisplay,
   getCurrentBillingPeriod,
   getCurrentLocalDateTime,
   normalizeSelectableMethod,
+  parseAmountDigits,
   safeAmount,
+  sanitizeAmountDigits,
 } from '../utils/billingUtils';
 import { BILLING_PAYMENT_METHODS, BillingPaymentMethod } from '../types';
 import { PaymentExpiryBadge } from '../components/PaymentExpiryBadge';
 import { DatePickerDDMMYYYY } from '../components/DatePickerDDMMYYYY';
 import { PaymentDurationSelector } from '../components/PaymentDurationSelector';
+import { AmountInput } from '../components/AmountInput';
 import {
   CreditCard,
   AlertTriangle,
@@ -99,7 +103,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
   const [studentId, setStudentId] = useState(defaultId);
   const [periodMonth, setPeriodMonth] = useState<string>(() => getCurrentBillingPeriod());
   const [monthlyRateOverrideInput, setMonthlyRateOverrideInput] = useState<string>('');
-  const [amount, setAmount] = useState<number>(0);
+  const [amountInput, setAmountInput] = useState<string>('');
   const [durationMonths, setDurationMonths] = useState<number>(1);
   const [paymentDate, setPaymentDate] = useState<string>(() => getCurrentLocalDateTime());
   const [paidUntilDate, setPaidUntilDate] = useState<string>(() =>
@@ -109,6 +113,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
   const [paymentMethod, setPaymentMethod] = useState<BillingPaymentMethod>('cash');
   const [notes, setNotes] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   const { handleDismiss, handleBackdropClick } = useModalDismiss({
     onClose,
@@ -141,21 +146,32 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
   }, [studentId, billingLedgers]);
 
   const parsedOverride =
-    monthlyRateOverrideInput.trim() !== '' ? safeAmount(monthlyRateOverrideInput, 0) : 0;
+    monthlyRateOverrideInput.trim() !== '' ? parseAmountDigits(monthlyRateOverrideInput) : 0;
   const defaultRoomRate = selectedSummary?.defaultRoomRate ?? settings.roomTariffs.comfort;
   const effectiveMonthlyRate =
     parsedOverride > 0 ? parsedOverride : selectedSummary?.monthlyRate ?? defaultRoomRate;
+  const numericAmount = parseAmountDigits(amountInput);
 
   const currentItemMetrics = useMemo(() => {
     if (!selectedSummary) {
-      return { expected: effectiveMonthlyRate, alreadyPaid: 0, remaining: effectiveMonthlyRate };
+      const expected = effectiveMonthlyRate * durationMonths;
+      return { expected, alreadyPaid: 0, remaining: expected };
+    }
+    if (durationMonths > 1) {
+      const expected = effectiveMonthlyRate * durationMonths;
+      return { expected, alreadyPaid: 0, remaining: expected };
     }
     const row = selectedSummary.months.find((m) => m.period === periodMonth);
     const alreadyPaid = row ? row.paidAmount : 0;
-    const expected = effectiveMonthlyRate;
-    const remaining = Math.max(0, expected - alreadyPaid);
-    return { expected, alreadyPaid, remaining };
-  }, [selectedSummary, periodMonth, effectiveMonthlyRate]);
+    const periodRemaining = Math.max(0, effectiveMonthlyRate - alreadyPaid);
+    const remaining =
+      periodRemaining > 0
+        ? periodRemaining
+        : selectedSummary.remainingBalance > 0
+        ? selectedSummary.remainingBalance
+        : 0;
+    return { expected: effectiveMonthlyRate, alreadyPaid, remaining };
+  }, [selectedSummary, periodMonth, effectiveMonthlyRate, durationMonths]);
 
   // Preload fields when resident or period changes
   useEffect(() => {
@@ -170,8 +186,14 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
 
     const row = selectedSummary.months.find((m) => m.period === periodMonth);
     const alreadyPaid = row ? row.paidAmount : 0;
-    const rem = Math.max(0, effectiveMonthlyRate - alreadyPaid);
-    setAmount(rem > 0 ? rem : effectiveMonthlyRate);
+    const periodRem = Math.max(0, effectiveMonthlyRate - alreadyPaid);
+    const initialTarget =
+      periodRem > 0
+        ? periodRem
+        : selectedSummary.remainingBalance > 0
+        ? selectedSummary.remainingBalance
+        : effectiveMonthlyRate;
+    setAmountInput(sanitizeAmountDigits(initialTarget));
     setPaymentMethod(normalizeSelectableMethod(row?.paymentMethod));
   }, [studentId, periodMonth, Boolean(selectedSummary)]);
 
@@ -186,34 +208,41 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
     setDurationMonths(months);
     setPaidUntilDate(addMonthsToDateStr(paymentDate, months));
     setPaidUntilManual(false);
+    const row = selectedSummary?.months.find((m) => m.period === periodMonth);
+    const alreadyPaid = row ? row.paidAmount : 0;
+    const singleMonthRem = Math.max(0, effectiveMonthlyRate - alreadyPaid);
     const targetAmt =
       months === 1
-        ? currentItemMetrics.remaining > 0
-          ? currentItemMetrics.remaining
+        ? singleMonthRem > 0
+          ? singleMonthRem
+          : selectedSummary && selectedSummary.remainingBalance > 0
+          ? selectedSummary.remainingBalance
           : effectiveMonthlyRate
         : effectiveMonthlyRate * months;
-    setAmount(targetAmt);
+    setAmountInput(sanitizeAmountDigits(targetAmt));
   };
 
   const handleOverrideChange = (valStr: string) => {
-    setMonthlyRateOverrideInput(valStr);
-    const nextOv = valStr.trim() !== '' ? safeAmount(valStr, 0) : 0;
+    const cleanVal = sanitizeAmountDigits(valStr);
+    setMonthlyRateOverrideInput(cleanVal);
+    const nextOv = parseAmountDigits(cleanVal);
     const nextRate = nextOv > 0 ? nextOv : selectedSummary?.monthlyRate ?? defaultRoomRate;
     const row = selectedSummary?.months.find((m) => m.period === periodMonth);
     const alreadyPaid = row ? row.paidAmount : 0;
     if (durationMonths === 1) {
-      setAmount(Math.max(0, nextRate - alreadyPaid));
+      const rem = Math.max(0, nextRate - alreadyPaid);
+      setAmountInput(sanitizeAmountDigits(rem > 0 ? rem : nextRate));
     } else {
-      setAmount(nextRate * durationMonths);
+      setAmountInput(sanitizeAmountDigits(nextRate * durationMonths));
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!studentId) return;
+    if (!studentId || isSaving) return;
     setFormError(null);
 
-    const payAmt = safeAmount(amount, 0);
+    const payAmt = safeAmount(numericAmount, 0);
     if (payAmt <= 0) {
       setFormError(t('students.modal.errPartialAmount'));
       return;
@@ -225,17 +254,26 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
         ? paidUntilDate
         : addMonthsToDateStr(normalizedDateTime, durationMonths);
 
-    recordPayment({
-      studentId,
-      amount: payAmt,
-      periodMonth,
-      paymentDate: normalizedDateTime,
-      paidUntil: resolvedPaidUntil,
-      paymentMethod,
-      notes: notes.trim() || undefined,
-      monthlyRateOverride: parsedOverride > 0 ? parsedOverride : undefined,
-    });
-    onClose();
+    setIsSaving(true);
+    try {
+      const res = await recordPayment({
+        studentId,
+        amount: payAmt,
+        periodMonth,
+        paymentDate: normalizedDateTime,
+        paidUntil: resolvedPaidUntil,
+        paymentMethod,
+        notes: notes.trim() || undefined,
+        monthlyRateOverride: parsedOverride > 0 ? parsedOverride : undefined,
+      });
+      if (!res.ok) {
+        setFormError(res.error);
+        return;
+      }
+      onClose();
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const getMonthLabel = (m: (typeof ACADEMIC_BILLING_MONTHS)[number]) => {
@@ -247,7 +285,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
   const selectedRoomType =
     selectedSummary?.roomType || selectedStudent?.roomType || selectedEntity?.app?.preferredRoomType;
 
-  const remainingAfterRecord = Math.max(0, currentItemMetrics.remaining - safeAmount(amount, 0));
+  const remainingAfterRecord = Math.max(0, currentItemMetrics.remaining - numericAmount);
 
   return (
     <div
@@ -331,13 +369,10 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
                       {t('billing.rateOverrideLabel')}:
                     </label>
                     <div className="flex items-center gap-1.5">
-                      <input
-                        type="number"
-                        min={0}
-                        step={50000}
+                      <AmountInput
                         value={monthlyRateOverrideInput}
-                        onChange={(e) => handleOverrideChange(e.target.value)}
-                        placeholder={String(defaultRoomRate)}
+                        onChange={(cleanDigits) => handleOverrideChange(cleanDigits)}
+                        placeholder={formatAmountDigits(defaultRoomRate) || '0'}
                         className="w-32 px-2 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-bold text-slate-900 tabular-nums"
                       />
                       {parsedOverride > 0 && (
@@ -399,14 +434,20 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
                   <div className="flex items-center gap-1.5 pt-1 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => setAmount(currentItemMetrics.remaining)}
+                      onClick={() => {
+                        setFormError(null);
+                        setAmountInput(sanitizeAmountDigits(currentItemMetrics.remaining));
+                      }}
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] cursor-pointer"
                     >
                       {t('billing.fillFullRemaining')} ({formatCurrency(currentItemMetrics.remaining)})
                     </button>
                     <button
                       type="button"
-                      onClick={() => setAmount(Math.round(currentItemMetrics.remaining / 2))}
+                      onClick={() => {
+                        setFormError(null);
+                        setAmountInput(sanitizeAmountDigits(Math.round(currentItemMetrics.remaining / 2)));
+                      }}
                       className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-[10px] cursor-pointer"
                     >
                       {t('billing.halfRemaining')}
@@ -419,16 +460,13 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
                 <label className="block font-bold text-slate-700 mb-1">
                   {t('payments.amountLabel')}:
                 </label>
-                <input
-                  type="number"
-                  min={1}
-                  step={1000}
-                  required
-                  value={amount}
-                  onChange={(e) => {
+                <AmountInput
+                  value={amountInput}
+                  onChange={(cleanDigits) => {
                     setFormError(null);
-                    setAmount(safeAmount(e.target.value === '' ? 0 : Number(e.target.value), 0));
+                    setAmountInput(cleanDigits);
                   }}
+                  placeholder="0"
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-slate-900 tabular-nums"
                 />
               </div>
@@ -527,16 +565,18 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
               <div className="pt-3 border-t border-slate-100 flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={handleDismiss}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors cursor-pointer"
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold rounded-xl transition-colors cursor-pointer"
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
+                  disabled={isSaving}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-xl shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Save className="w-4 h-4" /> {t('payments.savePayment')}
+                  <Save className="w-4 h-4" /> {isSaving ? '...' : t('payments.savePayment')}
                 </button>
               </div>
             </form>

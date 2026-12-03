@@ -1088,4 +1088,9 @@ export const ru: TranslationDictionary = {
   'telegram.issuePromptCategory': 'Выберите категорию проблемы:',
   'telegram.issuePromptDesc': 'Кратко опишите проблему (например: протекает кран в 15 комнате):',
   'telegram.issueSubmitted': 'Техническая заявка принята и передана дежурному сотруднику! ID заявки:',
+
+  // Database Sync & Reliability
+  'sync.errorTitle': 'Ошибка синхронизации с базой данных',
+  'sync.retry': 'Обновить',
+  'students.perPage': 'На странице',
 };

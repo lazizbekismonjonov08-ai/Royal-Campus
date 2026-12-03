@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useDorm } from '../context/DormContext';
 import { useI18n } from '../i18n/I18nContext';
 import { Application } from '../types';
-import { ClipboardList, CheckCircle2, XCircle, Copy, Check, KeyRound, BedDouble, Trash2 } from 'lucide-react';
+import { ClipboardList, CheckCircle2, XCircle, Copy, Check, KeyRound, BedDouble, Trash2, AlertTriangle, X } from 'lucide-react';
 import { ModalHeader } from '../components/ModalHeader';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
 
@@ -16,6 +16,8 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
   const [selectedApp, setSelectedApp] = useState<Application | null>(null);
   const [confirmDeleteApp, setConfirmDeleteApp] = useState<Application | null>(null);
   const [deleteToast, setDeleteToast] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [isBusy, setIsBusy] = useState<boolean>(false);
   const [filter, setFilter] = useState<string>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -43,16 +45,47 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
     return a.status === filter;
   });
 
-  const handleConfirmDeleteApp = () => {
-    if (!confirmDeleteApp) return;
+  const handleConfirmDeleteApp = async () => {
+    if (!confirmDeleteApp || isBusy) return;
     const deletedId = confirmDeleteApp.id;
-    deleteApplication(deletedId);
-    if (selectedApp?.id === deletedId) {
-      setSelectedApp(null);
+    setActionError(null);
+    setIsBusy(true);
+    try {
+      const res = await deleteApplication(deletedId);
+      if (!res.ok) {
+        setActionError(res.error);
+        setConfirmDeleteApp(null);
+        return;
+      }
+      if (selectedApp?.id === deletedId) {
+        setSelectedApp(null);
+      }
+      setConfirmDeleteApp(null);
+      setDeleteToast(t('applications.deletedToast', { id: deletedId }));
+      window.setTimeout(() => setDeleteToast(null), 4000);
+    } finally {
+      setIsBusy(false);
     }
-    setConfirmDeleteApp(null);
-    setDeleteToast(t('applications.deletedToast', { id: deletedId }));
-    window.setTimeout(() => setDeleteToast(null), 4000);
+  };
+
+  const handleReviewDecision = async (decision: 'approved' | 'rejected') => {
+    if (!selectedApp || isBusy) return;
+    const targetApp = selectedApp;
+    setActionError(null);
+    setIsBusy(true);
+    try {
+      const res = await reviewApplication(targetApp.id, decision);
+      if (!res.ok) {
+        setActionError(res.error || t('sync.errorTitle'));
+        return;
+      }
+      setSelectedApp(null);
+      if (decision === 'approved') {
+        onOpenAssignModal(targetApp, res.studentId);
+      }
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   return (
@@ -61,6 +94,21 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
         <div className="fixed top-5 right-5 z-50 bg-[#101C32] text-white text-xs px-4 py-2.5 rounded-xl shadow-2xl border border-[#C6A15B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="font-semibold">{deleteToast}</span>
+        </div>
+      )}
+      {actionError && !selectedApp && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="break-words">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="p-1 rounded-lg hover:bg-rose-100 text-rose-600 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
       {/* Header */}
@@ -340,13 +388,21 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
               </div>
             )}
 
+            {actionError && (
+              <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span className="break-words">{actionError}</span>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex flex-wrap items-center justify-end gap-2">
               {role !== 'security' && (
                 <button
                   type="button"
+                  disabled={isBusy}
                   onClick={() => setConfirmDeleteApp(selectedApp)}
-                  className="mr-auto px-3.5 py-2 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="mr-auto px-3.5 py-2 bg-rose-50 hover:bg-rose-600 disabled:opacity-50 text-rose-700 hover:text-white border border-rose-200 font-bold rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
                   <span>{t('common.delete')}</span>
@@ -355,25 +411,20 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
 
               <button
                 type="button"
-                onClick={() => {
-                  reviewApplication(selectedApp.id, 'rejected');
-                  setSelectedApp(null);
-                }}
-                className="px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl flex items-center gap-1 cursor-pointer"
+                disabled={isBusy}
+                onClick={() => void handleReviewDecision('rejected')}
+                className="px-4 py-2 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 font-bold rounded-xl flex items-center gap-1 cursor-pointer"
               >
                 <XCircle className="w-4 h-4" /> {t('applications.reject')}
               </button>
 
               <button
                 type="button"
-                onClick={() => {
-                  const resolvedStudentId = reviewApplication(selectedApp.id, 'approved');
-                  onOpenAssignModal(selectedApp, resolvedStudentId);
-                  setSelectedApp(null);
-                }}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1 cursor-pointer"
+                disabled={isBusy}
+                onClick={() => void handleReviewDecision('approved')}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-xl flex items-center gap-1 cursor-pointer"
               >
-                <CheckCircle2 className="w-4 h-4" /> {t('applications.approveAndAssign')}
+                <CheckCircle2 className="w-4 h-4" /> {isBusy ? '...' : t('applications.approveAndAssign')}
               </button>
             </div>
           </div>
@@ -402,8 +453,10 @@ export const S30_ApplicationsList: React.FC<AppsListProps> = ({ onOpenAssignModa
         }
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
-        onConfirm={handleConfirmDeleteApp}
-        onCancel={() => setConfirmDeleteApp(null)}
+        onConfirm={() => void handleConfirmDeleteApp()}
+        onCancel={() => {
+          if (!isBusy) setConfirmDeleteApp(null);
+        }}
       />
     </div>
   );

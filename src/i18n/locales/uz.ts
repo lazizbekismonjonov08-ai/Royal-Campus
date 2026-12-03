@@ -1088,4 +1088,9 @@ export const uz: TranslationDictionary = {
   'telegram.issuePromptCategory': 'Iltimos, muammo turini tanlang:',
   'telegram.issuePromptDesc': 'Muammo haqida qisqacha tavsif yozing (masalan: 15-xonada kran oqmoqda):',
   'telegram.issueSubmitted': '✅ Texnik muammo qabul qilindi va navbatchi xodimga yuborildi! Ariza ID:',
+
+  // Database Sync & Reliability
+  'sync.errorTitle': 'Ma’lumotlar bazasi bilan aloqa xatoligi',
+  'sync.retry': 'Qayta yuklash',
+  'students.perPage': 'Sahifada',
 };

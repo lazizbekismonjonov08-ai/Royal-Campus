@@ -1088,4 +1088,9 @@ export const en: TranslationDictionary = {
   'telegram.issuePromptCategory': 'Please select the issue category:',
   'telegram.issuePromptDesc': 'Please describe the problem briefly (e.g., tap leaking in room 15):',
   'telegram.issueSubmitted': '✅ Maintenance report logged and assigned to staff on duty! Ticket ID:',
+
+  // Database Sync & Reliability
+  'sync.errorTitle': 'Database synchronization error',
+  'sync.retry': 'Retry sync',
+  'students.perPage': 'Per page',
 };

@@ -243,7 +243,7 @@ export const S42_RoomConfigModal: React.FC<RoomConfigModalProps> = ({
 
       // Persist in state via context actions
       if (isEditing && roomToEdit) {
-        const result = updateRoom(roomToEdit.id, {
+        const result = await updateRoom(roomToEdit.id, {
           floor,
           roomNumber: cleanRoomNumber,
           bedIdentifiers,
@@ -261,7 +261,7 @@ export const S42_RoomConfigModal: React.FC<RoomConfigModalProps> = ({
 
         if (onSaved && result.room) onSaved(result.room);
       } else {
-        const result = addRoom({
+        const result = await addRoom({
           floor,
           roomNumber: cleanRoomNumber,
           bedIdentifiers,

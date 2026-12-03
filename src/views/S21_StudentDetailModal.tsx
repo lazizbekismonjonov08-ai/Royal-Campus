@@ -26,6 +26,7 @@ import {
   Copy,
   Check,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { ModalCloseButton } from '../components/ModalCloseButton';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
@@ -70,6 +71,8 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [isActionBusy, setIsActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const canManageCredentials = role !== 'security' && role !== 'student';
 
   const { handleDismiss, handleBackdropClick } = useModalDismiss({
@@ -130,16 +133,39 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
     setShowViolationInput(false);
   };
 
-  const handleQuickAccept = () => {
-    handleAcceptPayment(student.id, billingSummary.monthlyRate);
-    setSuccessToast(`${student.fullName}: ${formatCurrency(billingSummary.monthlyRate)}`);
-    setTimeout(() => setSuccessToast(null), 5000);
+  const handleQuickAccept = async () => {
+    if (isActionBusy) return;
+    setActionError(null);
+    setIsActionBusy(true);
+    try {
+      const res = await handleAcceptPayment(student.id, billingSummary.monthlyRate);
+      if (!res.ok) {
+        setActionError(res.error);
+        return;
+      }
+      setSuccessToast(`${student.fullName}: ${formatCurrency(billingSummary.monthlyRate)}`);
+      setTimeout(() => setSuccessToast(null), 5000);
+    } finally {
+      setIsActionBusy(false);
+    }
   };
 
-  const handleConfirmDelete = () => {
-    deleteStudent(student.id);
-    setShowDeleteConfirm(false);
-    onClose();
+  const handleConfirmDelete = async () => {
+    if (isActionBusy) return;
+    setActionError(null);
+    setIsActionBusy(true);
+    try {
+      const res = await deleteStudent(student.id);
+      if (!res.ok) {
+        setActionError(res.error);
+        setShowDeleteConfirm(false);
+        return;
+      }
+      setShowDeleteConfirm(false);
+      onClose();
+    } finally {
+      setIsActionBusy(false);
+    }
   };
 
   const handleCopyCred = (value: string, key: string) => {
@@ -155,12 +181,15 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
 
   const handleResetPassword = async () => {
     if (!canManageCredentials || isResettingPassword) return;
+    setActionError(null);
     setIsResettingPassword(true);
     try {
       const res = await resetResidentTempPassword(student.id);
       if (res.success && res.tempPassword) {
         setSuccessToast(t('students.passwordResetToast', { password: res.tempPassword }));
         window.setTimeout(() => setSuccessToast(null), 4500);
+      } else if (!res.success) {
+        setActionError(res.errorMessage || t('sync.errorTitle'));
       }
     } finally {
       setIsResettingPassword(false);
@@ -227,6 +256,21 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
               </strong>
             </span>
             <PaymentExpiryBadge paidUntilDate={billingSummary.paidUntilDate} compact />
+            <span className="text-slate-400">•</span>
+            <span className="text-slate-600">
+              {t('billing.remainingBalance')}:{' '}
+              <strong
+                className={
+                  billingSummary.remainingBalance > 0
+                    ? 'text-rose-600 tabular-nums'
+                    : 'text-emerald-600'
+                }
+              >
+                {billingSummary.remainingBalance > 0
+                  ? formatCurrency(billingSummary.remainingBalance)
+                  : t('student.noDebt')}
+              </strong>
+            </span>
           </div>
 
           {role !== 'security' && (
@@ -240,8 +284,9 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleQuickAccept}
-                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg shadow-2xs transition-colors flex items-center gap-1 cursor-pointer"
+                disabled={isActionBusy}
+                onClick={() => void handleQuickAccept()}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-lg shadow-2xs transition-colors flex items-center gap-1 cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" /> +1 {t('billing.monthShort')}
               </button>
@@ -311,6 +356,12 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
 
         {/* Tab Contents */}
         <div className="p-6 overflow-y-auto flex-1 text-xs space-y-4">
+          {actionError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="break-words">{actionError}</span>
+            </div>
+          )}
           {activeTab === 'profile' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2">
@@ -435,8 +486,16 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
                 </span>
                 <span>
                   {t('billing.remainingBalance')}:{' '}
-                  <strong className={billingSummary.remainingBalance > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                    {formatCurrency(billingSummary.remainingBalance)}
+                  <strong
+                    className={
+                      billingSummary.remainingBalance > 0
+                        ? 'text-rose-600 tabular-nums'
+                        : 'text-emerald-600'
+                    }
+                  >
+                    {billingSummary.remainingBalance > 0
+                      ? formatCurrency(billingSummary.remainingBalance)
+                      : t('student.noDebt')}
                   </strong>
                 </span>
                 <button
@@ -631,8 +690,10 @@ export const S21_StudentDetailModal: React.FC<StudentDetailProps> = ({
         }
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
-        onConfirm={handleConfirmDelete}
-        onCancel={() => setShowDeleteConfirm(false)}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!isActionBusy) setShowDeleteConfirm(false);
+        }}
       />
     </div>
   );

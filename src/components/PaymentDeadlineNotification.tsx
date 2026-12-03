@@ -69,6 +69,8 @@ export const PaymentDeadlineNotification: React.FC<PaymentDeadlineNotificationPr
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [remindedIds, setRemindedIds] = useState<Set<string>>(new Set());
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyStudentId, setBusyStudentId] = useState<string | null>(null);
 
   // Pre-index monthly payments by studentId and studentName for rapid lookup
   const paymentsByStudent = useMemo(() => {
@@ -194,18 +196,29 @@ export const PaymentDeadlineNotification: React.FC<PaymentDeadlineNotificationPr
   };
 
   // Action: Accept payment with 1-month automatic date advance
-  const handleQuickAcceptPayment = (studentId: string, amount: number) => {
+  const handleQuickAcceptPayment = async (studentId: string, amount: number) => {
+    if (busyStudentId === studentId) return;
     const std = students.find((s) => s.id === studentId);
-    handleAcceptPayment(studentId, amount);
-    setToastMessage(
-      t('deadline.paymentAcceptedToast', {
-        name: std?.fullName || t('assign.studentLabel'),
-        amount: formatCurrency(amount),
-      })
-    );
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 6000);
+    setActionError(null);
+    setBusyStudentId(studentId);
+    try {
+      const res = await handleAcceptPayment(studentId, amount);
+      if (!res.ok) {
+        setActionError(res.error);
+        return;
+      }
+      setToastMessage(
+        t('deadline.paymentAcceptedToast', {
+          name: std?.fullName || t('assign.studentLabel'),
+          amount: formatCurrency(amount),
+        })
+      );
+      setTimeout(() => {
+        setToastMessage(null);
+      }, 6000);
+    } finally {
+      setBusyStudentId(null);
+    }
   };
 
   // If no approaching deadlines found
@@ -249,6 +262,13 @@ export const PaymentDeadlineNotification: React.FC<PaymentDeadlineNotificationPr
         <div className="fixed bottom-5 right-5 z-50 bg-[#101C32] text-white text-xs px-4 py-2.5 rounded-xl shadow-2xl border border-[#C6A15B] flex items-center gap-2 animate-bounce">
           <Check className="w-4 h-4 text-emerald-400 shrink-0" />
           <span className="font-medium">{toastMessage}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="relative z-10 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span className="break-words">{actionError}</span>
         </div>
       )}
 
@@ -515,12 +535,13 @@ export const PaymentDeadlineNotification: React.FC<PaymentDeadlineNotificationPr
                       {/* Quick Accept Payment Button (+1 Month automatic advance) */}
                       <button
                         type="button"
-                        onClick={() => handleQuickAcceptPayment(item.student.id, item.amountDue || item.student.monthlyTariff)}
-                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-xs transition-colors flex items-center gap-1 cursor-pointer active:scale-95"
+                        disabled={busyStudentId === item.student.id}
+                        onClick={() => void handleQuickAcceptPayment(item.student.id, item.amountDue || item.student.monthlyTariff)}
+                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg shadow-xs transition-colors flex items-center gap-1 cursor-pointer active:scale-95"
                         title={t('deadline.acceptMonthBtn')}
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{t('deadline.acceptMonthBtn')}</span>
+                        <span>{busyStudentId === item.student.id ? '...' : t('deadline.acceptMonthBtn')}</span>
                       </button>
 
                       {/* Custom modal payment */}

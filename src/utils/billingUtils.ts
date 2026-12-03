@@ -39,10 +39,44 @@ export const ACADEMIC_BILLING_MONTHS: AcademicMonthMeta[] = [
 ];
 
 export const safeAmount = (value: unknown, fallback = 0): number => {
-  const num = typeof value === 'number' ? value : Number(value);
+  const normalized =
+    typeof value === 'string' ? value.replace(/[\s\u00A0_]/g, '') : value;
+  const num = typeof normalized === 'number' ? normalized : Number(normalized);
   if (!Number.isFinite(num) || num < 0) return fallback;
   return Math.round(num);
 };
+
+/**
+ * Strips all non-digit characters and leading zeros from a user-entered currency string.
+ * Returns "" when empty or zero so inputs can be fully cleared and show a gray placeholder="0"
+ * instead of forcing "0" and causing leading-zero typing bugs like "01000000".
+ */
+export function sanitizeAmountDigits(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined) return '';
+  const digits = String(raw).replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.replace(/^0+/, '');
+}
+
+/**
+ * Formats a clean digit string or number with space thousands separators (e.g. "1000000" -> "1 000 000").
+ * Returns "" for empty or zero values so the input stays blank with placeholder="0".
+ */
+export function formatAmountDigits(raw: string | number | null | undefined): string {
+  const clean = sanitizeAmountDigits(raw);
+  if (!clean) return '';
+  return clean.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+/**
+ * Parses a raw or space-formatted currency input string into a non-negative integer amount.
+ */
+export function parseAmountDigits(raw: string | number | null | undefined): number {
+  const clean = sanitizeAmountDigits(raw);
+  if (!clean) return 0;
+  const num = Number(clean);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+}
 
 export function isValidBillingPeriod(period?: string): boolean {
   return Boolean(period && /^\d{4}-\d{2}$/.test(period.trim()));
@@ -538,6 +572,271 @@ export interface StudentBillingSummary {
   lastPaymentAmount?: number;
 }
 
+export interface ResidentDebtCalculation {
+  totalPaid: number;
+  totalExpected: number;
+  remainingBalance: number;
+  coveredMonths: number;
+  overdueMonths: number;
+  billedMonths: number;
+  paidUntilDate?: string;
+}
+
+/**
+ * Estimates the integer number of monthly billing cycles between two ISO dates (YYYY-MM-DD).
+ * Uses calendar-aware month arithmetic (e.g. 09.09 -> 09.10 = 1, 09.09 -> 09.11 = 2,
+ * 31.01 -> 28.02 = 1). Returns `minMonths` when dates are invalid or end <= start.
+ */
+export function estimateCalendarMonthsDuration(
+  startDateStr?: string,
+  endDateStr?: string,
+  minMonths = 1
+): number {
+  const s = extractDatePart(startDateStr);
+  const e = extractDatePart(endDateStr);
+  const sm = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const em = e.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!sm || !em) return minMonths;
+
+  const sy = Number(sm[1]);
+  const sMon = Number(sm[2]);
+  const sd = Number(sm[3]);
+  const ey = Number(em[1]);
+  const eMon = Number(em[2]);
+  const ed = Number(em[3]);
+
+  const startMs = new Date(sy, sMon - 1, sd).getTime();
+  const endMs = new Date(ey, eMon - 1, ed).getTime();
+  const diffDays = Math.round((endMs - startMs) / 86400000);
+  if (diffDays <= 0) return minMonths;
+
+  const calendarMonths = (ey - sy) * 12 + (eMon - sMon) + (ed - sd) / 30;
+  return Math.max(minMonths, Math.round(calendarMonths));
+}
+
+interface BillingCoverageRecord {
+  amount: number;
+  paymentDate?: string;
+  paidUntil?: string;
+  periodMonth?: string;
+  sortKey: string;
+}
+
+/**
+ * Single source of truth for calculating a resident's total paid amount, expected charge,
+ * paid-through date, and outstanding debt (`remainingBalance`) across the entire application.
+ *
+ * Rules:
+ * 1. `totalPaid` sums ALL completed payments for the resident (regardless of whether their
+ *    periodMonth falls inside the 12-month academic array), or falls back to explicit ledger
+ *    entries when no payment rows are provided (e.g. Billing Editor live preview).
+ * 2. Covered billing months are derived chronologically from actual payment coverage windows
+ *    so multi-month lump-sum payments (e.g. 2 000 000 UZS for 2 months), early renewals,
+ *    and split partial installments for the same period are all credited accurately without
+ *    arbitrary dependence on `createdAt` or `contract.startDate`.
+ * 3. Overdue cycles are derived strictly from `paidUntilDate`:
+ *    - Not overdue (`daysRemaining >= 0`): `overdueMonths = 0`.
+ *    - Overdue (`daysRemaining < 0`): `overdueMonths = Math.ceil(Math.abs(daysRemaining) / 30)`
+ *      so 1–30 days past due (e.g. 3 days overdue) adds strictly 1 monthly rate, never 2.
+ * 4. Active residents with 0 paid owe 1 monthly rate; unassigned pending applicants owe 0.
+ * 5. `remainingBalance = Math.max(0, totalExpected - totalPaid)` always holds transparently.
+ */
+export function computeResidentDebtBalance(params: {
+  monthlyRate: number;
+  hasStartedResidency: boolean;
+  completedPayments: Payment[];
+  ledger?: StudentBillingLedger;
+  studentPaidUntil?: string;
+  referenceDate?: Date;
+}): ResidentDebtCalculation {
+  const {
+    monthlyRate,
+    hasStartedResidency,
+    completedPayments,
+    ledger,
+    studentPaidUntil,
+    referenceDate,
+  } = params;
+
+  const cleanRate = safeAmount(monthlyRate, 0);
+
+  // Build authoritative chronological payment records (oldest -> newest)
+  const records: BillingCoverageRecord[] = [];
+
+  if (completedPayments.length > 0) {
+    completedPayments.forEach((p, idx) => {
+      const amt = safeAmount(p.amount, 0);
+      const startDate = extractDatePart(p.paymentDate || p.date);
+      const explicitPaidUntil = isValidIsoDate(p.paidUntil) ? p.paidUntil!.trim() : '';
+      const resolvedEnd =
+        explicitPaidUntil || (startDate ? addMonthsToDateStr(startDate, 1) : '');
+      records.push({
+        amount: amt,
+        paymentDate: startDate || undefined,
+        paidUntil: resolvedEnd || undefined,
+        periodMonth: p.periodMonth,
+        sortKey: `${startDate || p.periodMonth || '0000-00-00'}|${resolvedEnd || '0000-00-00'}|${String(idx).padStart(4, '0')}`,
+      });
+    });
+  } else if (ledger?.months) {
+    Object.values(ledger.months)
+      .filter((entry) => entry && entry.status !== 'pending')
+      .sort((a, b) => a.period.localeCompare(b.period))
+      .forEach((entry, idx) => {
+        const entryRate =
+          entry.scheduledAmount && entry.scheduledAmount > 0
+            ? safeAmount(entry.scheduledAmount)
+            : cleanRate;
+        const amt =
+          entry.status === 'paid' && safeAmount(entry.paidAmount) === 0
+            ? entryRate
+            : safeAmount(entry.paidAmount);
+        if (amt <= 0 && entry.status !== 'partial') return;
+        const startDate = extractDatePart(entry.paymentDate) || `${entry.period}-01`;
+        const explicitPaidUntil = isValidIsoDate(entry.paidUntil) ? entry.paidUntil!.trim() : '';
+        const resolvedEnd = explicitPaidUntil || addMonthsToDateStr(startDate, 1);
+        records.push({
+          amount: amt,
+          paymentDate: startDate,
+          paidUntil: resolvedEnd,
+          periodMonth: entry.period,
+          sortKey: `${entry.period}|${startDate}|${resolvedEnd}|${String(idx).padStart(4, '0')}`,
+        });
+      });
+  }
+
+  records.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+
+  const totalPaid = records.reduce((sum, r) => sum + r.amount, 0);
+
+  // Resolve authoritative latest paidUntilDate when payments exist
+  const candidatePaidUntilDates: string[] = [];
+  if (totalPaid > 0 || records.length > 0) {
+    records.forEach((r) => {
+      if (isValidIsoDate(r.paidUntil)) {
+        candidatePaidUntilDates.push(r.paidUntil!);
+      }
+    });
+    if (completedPayments.length === 0 && isValidIsoDate(ledger?.paidUntil)) {
+      candidatePaidUntilDates.push(ledger!.paidUntil!.trim());
+    }
+    if (candidatePaidUntilDates.length === 0 && isValidIsoDate(studentPaidUntil)) {
+      candidatePaidUntilDates.push(studentPaidUntil!.trim());
+    }
+  }
+  candidatePaidUntilDates.sort();
+  const paidUntilDate =
+    candidatePaidUntilDates.length > 0
+      ? candidatePaidUntilDates[candidatePaidUntilDates.length - 1]
+      : undefined;
+
+  if (cleanRate <= 0) {
+    return {
+      totalPaid,
+      totalExpected: 0,
+      remainingBalance: 0,
+      coveredMonths: 0,
+      overdueMonths: 0,
+      billedMonths: 0,
+      paidUntilDate,
+    };
+  }
+
+  // Case 1: No payments recorded yet
+  if (totalPaid <= 0 && records.length === 0) {
+    if (!hasStartedResidency) {
+      return {
+        totalPaid: 0,
+        totalExpected: 0,
+        remainingBalance: 0,
+        coveredMonths: 0,
+        overdueMonths: 0,
+        billedMonths: 0,
+        paidUntilDate: undefined,
+      };
+    }
+    return {
+      totalPaid: 0,
+      totalExpected: cleanRate,
+      remainingBalance: cleanRate,
+      coveredMonths: 0,
+      overdueMonths: 1,
+      billedMonths: 1,
+      paidUntilDate: undefined,
+    };
+  }
+
+  // Case 2: One or more payments recorded — compute exact covered months chronologically
+  let coveredMonths = 0;
+  let highWaterPaidUntil = '';
+
+  records.forEach((r) => {
+    const start = r.paymentDate || '';
+    const end = r.paidUntil || '';
+
+    if (!highWaterPaidUntil) {
+      // First recorded payment window
+      let monthsForFirst = 1;
+      if (start && end && end > start) {
+        monthsForFirst = estimateCalendarMonthsDuration(start, end, 1);
+      } else if (r.amount > 0) {
+        monthsForFirst = Math.max(1, Math.round(r.amount / cleanRate));
+      }
+      coveredMonths += monthsForFirst;
+      if (end) highWaterPaidUntil = end;
+      return;
+    }
+
+    if (end && end <= highWaterPaidUntil) {
+      // Additional installment for an already-covered window (does not add a new month)
+      return;
+    }
+
+    if (end) {
+      if (start && start < highWaterPaidUntil) {
+        // Early renewal or partial adjustment extending from previous paidUntil
+        const extensionMonths = estimateCalendarMonthsDuration(highWaterPaidUntil, end, 0);
+        coveredMonths += extensionMonths;
+      } else if (start && end > start) {
+        // New billing cycle starting on or after previous paidUntil
+        coveredMonths += estimateCalendarMonthsDuration(start, end, 1);
+      } else if (r.amount > 0) {
+        coveredMonths += Math.max(1, Math.round(r.amount / cleanRate));
+      } else {
+        coveredMonths += 1;
+      }
+      highWaterPaidUntil = end;
+    } else if (r.amount > 0) {
+      coveredMonths += Math.max(1, Math.round(r.amount / cleanRate));
+    }
+  });
+
+  if (coveredMonths < 1) {
+    coveredMonths = 1;
+  }
+
+  // Compute overdue cycles strictly from paidUntilDate (1..30 days past due = 1 month)
+  const expiry = computePaymentExpiryInfo(paidUntilDate, referenceDate);
+  const overdueMonths =
+    expiry.status === 'overdue' && expiry.daysRemaining !== null
+      ? Math.ceil(Math.abs(expiry.daysRemaining) / 30)
+      : 0;
+
+  const billedMonths = coveredMonths + overdueMonths;
+  const totalExpected = billedMonths * cleanRate;
+  const remainingBalance = Math.max(0, totalExpected - totalPaid);
+
+  return {
+    totalPaid,
+    totalExpected,
+    remainingBalance,
+    coveredMonths,
+    overdueMonths,
+    billedMonths,
+    paidUntilDate,
+  };
+}
+
 export function computeStudentBillingSummary(params: {
   entityId: string;
   student?: Student;
@@ -547,6 +846,7 @@ export function computeStudentBillingSummary(params: {
   settings: DormSettings;
   payments: Payment[];
   ledger?: StudentBillingLedger;
+  referenceDate?: Date;
 }): StudentBillingSummary {
   const {
     entityId,
@@ -557,6 +857,7 @@ export function computeStudentBillingSummary(params: {
     settings,
     payments,
     ledger,
+    referenceDate,
   } = params;
 
   const rateInfo = resolveMonthlyRateInfo({
@@ -570,7 +871,7 @@ export function computeStudentBillingSummary(params: {
   const monthlyRate = rateInfo.monthlyRate;
   const currentPeriod = getCurrentBillingPeriod();
 
-  // Determine residency start month within 2026-09 .. 2027-08
+  // Determine residency start month within 2026-09 .. 2027-08 (for schedule row indicators)
   const rawStartDate =
     contract?.startDate ||
     (student?.roomNumber ? student.createdAt : undefined) ||
@@ -585,13 +886,13 @@ export function computeStudentBillingSummary(params: {
       ? lastAcademic
       : rawStartPeriod;
 
-  // Strictly include completed monthly payments (valid YYYY-MM periods only)
+  // Include ALL completed monthly payments for this entity (including any valid YYYY-MM period)
   const completedStudentPayments = payments
     .filter(
       (p) =>
         p.studentId === entityId &&
         p.status === 'completed' &&
-        isValidBillingPeriod(p.periodMonth)
+        (isValidBillingPeriod(p.periodMonth) || safeAmount(p.amount) > 0)
     )
     .sort(comparePaymentsChronoDesc);
 
@@ -609,7 +910,17 @@ export function computeStudentBillingSummary(params: {
       application?.status === 'approved'
   );
 
-  // Build 12-month rows (2026-09 through 2027-08)
+  // Unified, single-source-of-truth debt & balance calculation
+  const debtCalc = computeResidentDebtBalance({
+    monthlyRate,
+    hasStartedResidency,
+    completedPayments: completedStudentPayments,
+    ledger,
+    studentPaidUntil: student?.paidUntil,
+    referenceDate,
+  });
+
+  // Build 12-month schedule rows (2026-09 through 2027-08)
   const months: ComputedMonthRow[] = ACADEMIC_BILLING_MONTHS.map((meta) => {
     const ledgerEntry = ledger?.months?.[meta.period];
     const matchedPayments = completedStudentPayments.filter(
@@ -647,13 +958,13 @@ export function computeStudentBillingSummary(params: {
       paidAmount = 0;
     }
 
-    // Resolve coverage end date for this month row (explicit paidUntil or paymentDate + 30 days)
+    // Resolve coverage end date for this month row (explicit paidUntil or paymentDate + 1 month)
     const explicitRowPaidUntil =
       (isValidIsoDate(ledgerEntry?.paidUntil) ? ledgerEntry!.paidUntil!.trim() : '') ||
       (isValidIsoDate(matchedPayments[0]?.paidUntil) ? matchedPayments[0]!.paidUntil!.trim() : '');
     const paidUntil =
       paidAmount > 0
-        ? explicitRowPaidUntil || (paymentDate ? addDaysToDateStr(paymentDate, 30) : undefined)
+        ? explicitRowPaidUntil || (paymentDate ? addMonthsToDateStr(paymentDate, 1) : undefined)
         : undefined;
 
     const isElapsedOrCurrent =
@@ -685,18 +996,44 @@ export function computeStudentBillingSummary(params: {
     };
   });
 
-  const activeMonths = months.filter((m) => m.isActiveMonth);
-  const activeMonthsCount = activeMonths.length;
-  const totalActiveExpected = activeMonths.reduce((sum, m) => sum + m.rate, 0);
-  const totalMonthlyPaid = months.reduce((sum, m) => sum + m.paidAmount, 0);
-  const monthlyRemaining = activeMonths.reduce(
-    (sum, m) => sum + (m.status === 'paid' ? 0 : Math.max(0, m.rate - m.paidAmount)),
-    0
-  );
+  // Carry over multi-month lump-sum payment surpluses across consecutive unpaid schedule months
+  // (e.g. a single 2 000 000 UZS payment on 2026-09 at 1 000 000 UZS/mo covers 2026-09 and 2026-10)
+  for (let i = 0; i < months.length; i++) {
+    const row = months[i];
+    if (row.rate > 0 && row.paidAmount > row.rate) {
+      let surplus = row.paidAmount - row.rate;
+      const sourcePaymentDate = row.paymentDate;
+      const sourceMethod = row.paymentMethod;
+      const sourcePaidUntil = row.paidUntil;
+      const sourceNotes = row.notes;
 
-  const totalExpected = totalActiveExpected;
-  const totalPaid = totalMonthlyPaid;
-  const remainingBalance = monthlyRemaining;
+      row.paidAmount = row.rate;
+      row.status = 'paid';
+      row.remainingAmount = 0;
+
+      for (let j = i + 1; j < months.length && surplus > 0; j++) {
+        const nextRow = months[j];
+        if (nextRow.status === 'paid' || nextRow.rate <= 0) continue;
+        const needed = Math.max(0, nextRow.rate - nextRow.paidAmount);
+        if (needed <= 0) continue;
+        const allocate = Math.min(surplus, needed);
+        nextRow.paidAmount += allocate;
+        surplus -= allocate;
+        nextRow.status = nextRow.paidAmount >= nextRow.rate ? 'paid' : 'partial';
+        nextRow.remainingAmount =
+          nextRow.status === 'paid' ? 0 : Math.max(0, nextRow.rate - nextRow.paidAmount);
+        if (!nextRow.paymentDate) nextRow.paymentDate = sourcePaymentDate;
+        if (!nextRow.paymentMethod) nextRow.paymentMethod = sourceMethod;
+        if (!nextRow.paidUntil) nextRow.paidUntil = sourcePaidUntil;
+        if (!nextRow.notes) nextRow.notes = sourceNotes;
+      }
+
+      if (surplus > 0) {
+        // Keep any remaining overpayment beyond the 12th month on the source row so totals never lose money
+        row.paidAmount += surplus;
+      }
+    }
+  }
 
   const paidMonths = months.filter((m) => m.status === 'paid');
   const paidUntilPeriod =
@@ -704,33 +1041,6 @@ export function computeStudentBillingSummary(params: {
   const firstUnpaidActive = months.find(
     (m) => m.status !== 'paid' && m.period >= startPeriod
   );
-
-  // Resolve authoritative active paidUntilDate (YYYY-MM-DD) from actual payment coverage dates
-  // (never truncated to end of calendar month).
-  const candidatePaidUntilDates: string[] = [];
-  if (totalMonthlyPaid > 0 || completedStudentPayments.length > 0) {
-    completedStudentPayments.forEach((p) => {
-      if (isValidIsoDate(p.paidUntil)) {
-        candidatePaidUntilDates.push(p.paidUntil!.trim());
-      } else if (extractDatePart(p.paymentDate)) {
-        const computed = addDaysToDateStr(p.paymentDate, 30);
-        if (isValidIsoDate(computed)) candidatePaidUntilDates.push(computed);
-      }
-    });
-    months.forEach((m) => {
-      if (m.paidAmount > 0 && isValidIsoDate(m.paidUntil)) {
-        candidatePaidUntilDates.push(m.paidUntil!.trim());
-      }
-    });
-    if (isValidIsoDate(ledger?.paidUntil)) {
-      candidatePaidUntilDates.push(ledger!.paidUntil!.trim());
-    }
-  }
-  candidatePaidUntilDates.sort();
-  const paidUntilDate =
-    candidatePaidUntilDates.length > 0
-      ? candidatePaidUntilDates[candidatePaidUntilDates.length - 1]
-      : undefined;
 
   const latestPayment = completedStudentPayments[0];
 
@@ -743,15 +1053,15 @@ export function computeStudentBillingSummary(params: {
     capacity: rateInfo.capacity,
     room: rateInfo.room,
     months,
-    activeMonthsCount,
-    totalActiveExpected,
-    totalMonthlyPaid,
-    monthlyRemaining,
-    totalExpected,
-    totalPaid,
-    remainingBalance,
+    activeMonthsCount: debtCalc.billedMonths,
+    totalActiveExpected: debtCalc.totalExpected,
+    totalMonthlyPaid: debtCalc.totalPaid,
+    monthlyRemaining: debtCalc.remainingBalance,
+    totalExpected: debtCalc.totalExpected,
+    totalPaid: debtCalc.totalPaid,
+    remainingBalance: debtCalc.remainingBalance,
     paidUntilPeriod,
-    paidUntilDate,
+    paidUntilDate: debtCalc.paidUntilDate,
     nextDuePeriod: firstUnpaidActive?.period,
     lastPaymentDate: combinePaymentDateTime(latestPayment),
     lastPaymentMethod: normalizeBillingMethod(latestPayment?.paymentMethod),

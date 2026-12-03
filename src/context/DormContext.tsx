@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Role,
   Room,
@@ -78,8 +78,9 @@ import {
   ConnectionTestResult,
 } from '../services/accessControl/types';
 import {
+  SyncResult,
   fetchStaffUsersFromSupabase,
-  loadAndSeedSupabaseData,
+  loadAndSeedSupabaseDataDetailed,
   syncAssignBedFlow,
   syncCreateResidentWithPlacement,
   syncDeleteApplicationCascade,
@@ -100,6 +101,13 @@ import {
   syncUpsertResident,
   syncUpsertRoomAndBeds,
 } from '../services/supabaseSync';
+
+let idSequenceCounter = 0;
+function generateUniqueId(prefix: string): string {
+  idSequenceCounter = (idSequenceCounter + 1) % 10000;
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `${prefix}-${Date.now()}-${String(idSequenceCounter).padStart(4, '0')}-${rand}`;
+}
 
 interface DormContextType {
   role: Role;
@@ -128,7 +136,10 @@ interface DormContextType {
   setRoomFilter: (filter: string) => void;
   isLoadingData: boolean;
   hasSyncedSupabase: boolean;
-  refreshFromSupabase: () => Promise<void>;
+  syncError: string | null;
+  clearSyncError: () => void;
+  reportSyncError: (msg: string) => void;
+  refreshFromSupabase: () => Promise<SyncResult<void>>;
 
   // Key KPI metrics
   stats: {
@@ -157,8 +168,8 @@ interface DormContextType {
     occupancyPercentage: number;
   };
 
-  // Actions
-  addStudent: (studentData: Partial<Student>) => Student;
+  // Actions (Supabase-verified)
+  addStudent: (studentData: Partial<Student>) => Promise<SyncResult<Student>>;
   createResidentWithPlacement: (params: {
     resident: {
       fullName: string;
@@ -177,35 +188,48 @@ interface DormContextType {
     };
     placement?: { roomId: string; bedId: string } | null;
     initialBilling?: InitialBillingSetup;
-  }) => Promise<{
-    student: Student;
-    tempLogin: string;
-    tempPassword: string;
-    roomNumber?: string;
-    bedLabel?: string;
-    floor?: number;
-    contractNumber?: string;
-  } | null>;
-  updateStudent: (id: string, updates: Partial<Student>) => void;
-  deleteStudent: (id: string) => void;
+  }) => Promise<
+    | {
+        ok: true;
+        student: Student;
+        tempLogin: string;
+        tempPassword: string;
+        roomNumber?: string;
+        bedLabel?: string;
+        floor?: number;
+        contractNumber?: string;
+      }
+    | { ok: false; error: string }
+  >;
+  updateStudent: (id: string, updates: Partial<Student>) => Promise<SyncResult<void>>;
+  deleteStudent: (id: string) => Promise<SyncResult<void>>;
   resetResidentTempPassword: (
     studentId: string
   ) => Promise<{ success: boolean; tempPassword?: string; errorMessage?: string }>;
   syncLoggedInResidentToState: (resident: Student) => void;
   
-  submitApplication: (appData: Omit<Application, 'id' | 'submittedAt' | 'status'>) => Application;
-  reviewApplication: (id: string, status: ApplicationStatus, notes?: string) => string | undefined;
-  deleteApplication: (id: string) => void;
+  submitApplication: (
+    appData: Omit<Application, 'id' | 'submittedAt' | 'status'>
+  ) => Promise<SyncResult<Application>>;
+  reviewApplication: (
+    id: string,
+    status: ApplicationStatus,
+    notes?: string
+  ) => Promise<{ ok: boolean; studentId?: string; error?: string }>;
+  deleteApplication: (id: string) => Promise<SyncResult<void>>;
 
   assignBed: (
     studentId: string,
     roomId: string,
     bedId: string,
     initialBilling?: InitialBillingSetup
-  ) => Promise<{ tempLogin: string; tempPassword: string; roomNumber: string; bedLabel: string } | null>;
-  transferBed: (studentId: string, newRoomId: string, newBedId: string) => void;
-  releaseBed: (bedId: string) => void;
-  resetAllBedsToAvailable: () => void;
+  ) => Promise<
+    | { ok: true; tempLogin: string; tempPassword: string; roomNumber: string; bedLabel: string }
+    | { ok: false; error: string }
+  >;
+  transferBed: (studentId: string, newRoomId: string, newBedId: string) => Promise<SyncResult<void>>;
+  releaseBed: (bedId: string) => Promise<SyncResult<void>>;
+  resetAllBedsToAvailable: () => Promise<SyncResult<void>>;
 
   // Manual Room & Bed Configuration (Owner & Manager Only)
   canConfigureRooms: boolean;
@@ -217,7 +241,7 @@ interface DormContextType {
     bedIdentifiers: string[];
     status?: 'available' | 'maintenance' | 'closed';
     notes?: string;
-  }) => { success: boolean; error?: string; room?: Room };
+  }) => Promise<{ success: boolean; error?: string; room?: Room }>;
   updateRoom: (
     roomId: string,
     updates: {
@@ -229,8 +253,8 @@ interface DormContextType {
       status?: 'available' | 'maintenance' | 'closed';
       notes?: string;
     }
-  ) => { success: boolean; error?: string; room?: Room };
-  deleteRoom: (roomId: string) => { success: boolean; error?: string };
+  ) => Promise<{ success: boolean; error?: string; room?: Room }>;
+  deleteRoom: (roomId: string) => Promise<{ success: boolean; error?: string }>;
   updateBed: (
     roomId: string,
     bedId: string,
@@ -238,7 +262,7 @@ interface DormContextType {
       bedIdentifier?: string;
       status?: 'available' | 'maintenance' | 'reserved';
     }
-  ) => { success: boolean; error?: string };
+  ) => Promise<{ success: boolean; error?: string }>;
 
   // 1st Floor Common Areas Configuration
   addCommonArea: (areaData: Omit<CommonArea, 'id'>) => void;
@@ -254,8 +278,8 @@ interface DormContextType {
     paymentMethod: BillingPaymentMethod;
     notes?: string;
     monthlyRateOverride?: number;
-  }) => Payment;
-  handleAcceptPayment: (studentId: string, amount: number) => Payment;
+  }) => Promise<SyncResult<Payment>>;
+  handleAcceptPayment: (studentId: string, amount: number) => Promise<SyncResult<Payment>>;
   billingLedgers: Record<string, StudentBillingLedger>;
   updateStudentBillingLedger: (
     entityId: string,
@@ -264,7 +288,7 @@ interface DormContextType {
       paidUntil?: string;
       months: Record<string, MonthlyBillingEntry>;
     }
-  ) => void;
+  ) => Promise<SyncResult<void>>;
   upsertBillingEntry: (params: {
     entityId: string;
     periodMonth: string; // 'YYYY-MM'
@@ -275,7 +299,7 @@ interface DormContextType {
     paidUntil?: string;
     notes?: string;
     monthlyRateOverride?: number;
-  }) => void;
+  }) => Promise<SyncResult<void>>;
 
   createIssue: (issueData: {
     category: Issue['category'];
@@ -340,7 +364,7 @@ interface DormContextType {
   toggleStaffUserActive: (id: string) => Promise<{ success: boolean; errorMessage?: string }>;
   deleteStaffUser: (id: string) => Promise<{ success: boolean; errorMessage?: string }>;
 
-  updateSettings: (newSettings: DormSettings) => void;
+  updateSettings: (newSettings: DormSettings) => Promise<SyncResult<void>>;
   resetToDefaults: () => void;
   markNotificationAsRead: (id: string) => void;
   markAllNotificationsAsRead: () => void;
@@ -598,6 +622,56 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         // Always sanitize & deduplicate notifications on load (purges any legacy fake/seed entries)
         parsed.notifications = sanitizeAndDedupeNotifications(parsed.notifications);
+        // Recompute cached students' debt & payment status via the single unified billing formula
+        if (Array.isArray(parsed.students)) {
+          const cachedRooms: Room[] = Array.isArray(parsed.rooms) ? parsed.rooms : [];
+          const cachedApps: Application[] = Array.isArray(parsed.applications) ? parsed.applications : [];
+          const cachedContracts: Contract[] = Array.isArray(parsed.contracts) ? parsed.contracts : [];
+          const cachedPayments: Payment[] = Array.isArray(parsed.payments) ? parsed.payments : [];
+          const cachedLedgers: Record<string, StudentBillingLedger> =
+            parsed.billingLedgers && typeof parsed.billingLedgers === 'object'
+              ? parsed.billingLedgers
+              : {};
+          const cachedSettings: DormSettings = parsed.settings || INITIAL_SETTINGS;
+
+          parsed.students = parsed.students.map((s: Student) => {
+            const linkedApp = findLinkedApplication(s, cachedApps);
+            const activeCnt = cachedContracts.find(
+              (c) => c.studentId === s.id && c.status === 'active'
+            );
+            const summary = computeStudentBillingSummary({
+              entityId: s.id,
+              student: s,
+              application: linkedApp,
+              contract: activeCnt,
+              rooms: cachedRooms,
+              settings: cachedSettings,
+              payments: cachedPayments,
+              ledger: cachedLedgers[s.id],
+            });
+            const finalPaidUntil = summary.paidUntilDate || '';
+            const expiryInfo = computePaymentExpiryInfo(finalPaidUntil);
+            const computedPaymentStatus: 'paid' | 'due_soon' | 'overdue' =
+              expiryInfo.status === 'overdue'
+                ? 'overdue'
+                : expiryInfo.status === 'expiring_soon'
+                ? 'due_soon'
+                : expiryInfo.status === 'active'
+                ? 'paid'
+                : summary.remainingBalance > 0
+                ? 'overdue'
+                : 'paid';
+            return {
+              ...s,
+              monthlyTariff: summary.monthlyRate,
+              debtAmount: summary.remainingBalance,
+              paymentStatus: computedPaymentStatus,
+              paidUntil: finalPaidUntil,
+              nextPaymentDueDate: finalPaidUntil,
+              nextPaymentDate: finalPaidUntil,
+            };
+          });
+        }
         return parsed;
       }
     } catch (e) {
@@ -611,8 +685,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   });
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
   const [hasSyncedSupabase, setHasSyncedSupabase] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const clearSyncError = useCallback(() => setSyncError(null), []);
+  const reportSyncError = useCallback((msg: string) => setSyncError(msg), []);
 
   // Save changes to localStorage as fast client cache
   useEffect(() => {
@@ -623,12 +704,19 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [state]);
 
-  const refreshFromSupabase = useCallback(async () => {
+  const refreshFromSupabase = useCallback(async (): Promise<SyncResult<void>> => {
     setIsLoadingData(true);
     try {
-      const hydrated = await loadAndSeedSupabaseData(state.settings || INITIAL_SETTINGS);
-      if (!hydrated) return;
+      const res = await loadAndSeedSupabaseDataDetailed(
+        stateRef.current.settings || INITIAL_SETTINGS
+      );
+      if (!res.ok || !res.data) {
+        const errMsg = res.ok ? 'Could not load records from Supabase.' : res.error;
+        setSyncError(errMsg);
+        return { ok: false, error: errMsg };
+      }
 
+      const hydrated = res.data;
       setState((prev: typeof state) => {
         const nextState = {
           ...prev,
@@ -640,18 +728,21 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           contracts: hydrated.contracts,
           staffUsers: hydrated.staffUsers,
         };
+        stateRef.current = nextState;
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
         } catch (e) {
           console.error('Failed to cache hydrated Supabase state', e);
         }
-          return nextState;
-        });
-        setHasSyncedSupabase(true);
-      } finally {
-        setIsLoadingData(false);
-      }
-    }, []);
+        return nextState;
+      });
+      setHasSyncedSupabase(true);
+      setSyncError(null);
+      return { ok: true };
+    } finally {
+      setIsLoadingData(false);
+    }
+  }, []);
 
   // Load rooms, beds, applications, residents, payments, and staff_users from Supabase on startup
   // (automatically seeds 56 rooms & 344 beds once if empty)
@@ -659,9 +750,16 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let active = true;
     (async () => {
       try {
-        const hydrated = await loadAndSeedSupabaseData(INITIAL_SETTINGS);
-        if (!active || !hydrated) return;
+        const res = await loadAndSeedSupabaseDataDetailed(
+          stateRef.current.settings || INITIAL_SETTINGS
+        );
+        if (!active) return;
+        if (!res.ok || !res.data) {
+          setSyncError(res.ok ? 'Could not load records from Supabase.' : res.error);
+          return;
+        }
 
+        const hydrated = res.data;
         setState((prev: typeof state) => {
           const nextState = {
             ...prev,
@@ -673,6 +771,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
             contracts: hydrated.contracts,
             staffUsers: hydrated.staffUsers,
           };
+          stateRef.current = nextState;
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
           } catch (e) {
@@ -681,6 +780,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return nextState;
         });
         setHasSyncedSupabase(true);
+        setSyncError(null);
       } finally {
         if (active) {
           setIsLoadingData(false);
@@ -917,13 +1017,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   // Actions
-  const addStudent = (data: Partial<Student>): Student => {
+  const addStudent: DormContextType['addStudent'] = async (data) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to add students.');
-      return {} as Student;
+      const err = 'Security role is not permitted to add students.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const newId = `std-${Date.now()}`;
+    const currentSettings = stateRef.current.settings || INITIAL_SETTINGS;
+    const newId = generateUniqueId('std');
     const validTypes: RoomType[] = ['standard', 'standard_plus', 'comfort', 'comfort_plus', 'lux'];
     const resolvedType: RoomType =
       data.roomType && validTypes.includes(data.roomType) ? data.roomType : 'comfort';
@@ -948,7 +1050,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       roomType: resolvedType,
       monthlyTariff:
         data.monthlyTariff ||
-        (settings.roomTariffs?.[resolvedType] ?? INITIAL_SETTINGS.roomTariffs[resolvedType]),
+        (currentSettings.roomTariffs?.[resolvedType] ?? INITIAL_SETTINGS.roomTariffs[resolvedType]),
       paidUntil: '',
       nextPaymentDueDate: '',
       debtAmount: 0,
@@ -958,26 +1060,38 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       tempPassword,
     };
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      students: [newStudent, ...prev.students],
-    }));
+    const syncRes = await syncUpsertResident(newStudent);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
-    void syncUpsertResident(newStudent);
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        students: [newStudent, ...prev.students.filter((s: Student) => s.id !== newStudent.id)],
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
+
+    setSyncError(null);
     addAudit('Rezident qo\'shildi', 'Student', newStudent.id, undefined, newStudent.fullName);
-    return newStudent;
+    return { ok: true, data: newStudent };
   };
 
   const createResidentWithPlacement: DormContextType['createResidentWithPlacement'] = async (params) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to add residents.');
-      return null;
+      const err = 'Security role is not permitted to add residents.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
+    const liveState = stateRef.current;
     const { resident, placement, initialBilling } = params;
     const nowIso = new Date().toISOString();
     const todayStr = nowIso.slice(0, 10);
-    const newId = `std-${Date.now()}`;
+    const newId = generateUniqueId('std');
     const phoneKey = normalizePhoneKey(resident.phone);
     const formattedPhone = phoneKey.length >= 9 ? formatUzPhoneDisplay(resident.phone) : resident.phone.trim();
     const tempLogin = formattedPhone || resident.phone.trim();
@@ -988,7 +1102,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let preRoom: Room | undefined;
     let preBed: Bed | undefined;
     if (placement?.roomId && placement?.bedId) {
-      preRoom = rooms.find((r: Room) => r.id === placement.roomId);
+      preRoom = liveState.rooms.find((r: Room) => r.id === placement.roomId);
       preBed = preRoom?.beds.find((b: Bed) => b.id === placement.bedId);
       if (
         !preRoom ||
@@ -997,7 +1111,10 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         preRoom.status === 'closed' ||
         preBed.status !== 'available'
       ) {
-        return null;
+        return {
+          ok: false,
+          error: 'Tanlangan xona yoki yotoq band yoxud texnik xizmatda. Iltimos, boshqa bo‘sh o‘rin tanlang.',
+        };
       }
     }
 
@@ -1005,47 +1122,19 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const preRawType: RoomType =
       preRoom?.type ||
       (resident.roomType && validRoomTypes.includes(resident.roomType) ? resident.roomType : 'comfort');
-    const preResolvedTariff =
+    const overrideRateForSync =
       initialBilling?.monthlyRateOverride && initialBilling.monthlyRateOverride > 0
         ? safeAmount(initialBilling.monthlyRateOverride)
-        : settings.roomTariffs?.[preRawType] ??
-          preRoom?.priceMonthly ??
-          resident.monthlyTariff ??
-          INITIAL_SETTINGS.roomTariffs[preRawType];
+        : undefined;
+    const preResolvedTariff =
+      overrideRateForSync ??
+      liveState.settings.roomTariffs?.[preRawType] ??
+      preRoom?.priceMonthly ??
+      resident.monthlyTariff ??
+      INITIAL_SETTINGS.roomTariffs[preRawType];
     const preBedLabel = preBed ? preBed.bedIdentifier || String(preBed.bedNumber) : undefined;
     const preContractNumber =
-      preRoom && preBedLabel ? `RC-2026/${preRoom.roomNumber}-${preBedLabel}` : undefined;
-
-    const previewStudent: Student = {
-      id: newId,
-      fullName: resident.fullName.trim(),
-      phone: formattedPhone || resident.phone.trim(),
-      birthDate: resident.birthDate.trim(),
-      passportNumber: resident.passportNumber.trim().toUpperCase(),
-      university: resident.university.trim(),
-      faculty: resident.faculty.trim(),
-      degreeLevel: resident.degreeLevel,
-      course: resident.course,
-      group: resident.group.trim(),
-      parentPhone: resident.parentPhone.trim(),
-      permanentAddress: resident.permanentAddress.trim(),
-      status: 'active',
-      roomId: preRoom?.id,
-      bedId: preBed?.id,
-      roomNumber: preRoom?.roomNumber,
-      bedNumber: preBed?.bedNumber,
-      bedIdentifier: preBedLabel,
-      floor: preRoom?.floor,
-      roomType: preRawType,
-      monthlyTariff: preResolvedTariff,
-      paidUntil: '',
-      nextPaymentDueDate: '',
-      debtAmount: 0,
-      createdAt: todayStr,
-      telegramChatId: `tg_${Date.now()}`,
-      tempLogin,
-      tempPassword,
-    };
+      preRoom && preBedLabel ? `RC-2026/${preRoom.roomNumber}-${bedLabelSafe(preBedLabel)}` : undefined;
 
     const billingDateTimeForSync = ensureDateTimeValue(initialBilling?.paymentDate);
     const billingDateOnlyForSync = extractDatePart(billingDateTimeForSync) || todayStr;
@@ -1072,7 +1161,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : addMonthsToDateStr(billingDateTimeForSync, durationMonthsForSync)
         : '';
 
-    const initialPaymentId = `PAY-${Date.now() + 1}-MO`;
+    const initialPaymentId = generateUniqueId('PAY');
     const initialPaymentsForSync: Payment[] =
       monthPaidAmountForSync > 0
         ? [
@@ -1100,57 +1189,68 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : [];
 
     const studentForSync: Student = {
-      ...previewStudent,
+      id: newId,
+      fullName: resident.fullName.trim(),
+      phone: formattedPhone || resident.phone.trim(),
+      birthDate: resident.birthDate.trim(),
+      passportNumber: resident.passportNumber.trim().toUpperCase(),
+      university: resident.university.trim(),
+      faculty: resident.faculty.trim(),
+      degreeLevel: resident.degreeLevel,
+      course: resident.course,
+      group: resident.group.trim(),
+      parentPhone: resident.parentPhone.trim(),
+      permanentAddress: resident.permanentAddress.trim(),
+      status: 'active',
+      roomId: preRoom?.id,
+      bedId: preBed?.id,
+      roomNumber: preRoom?.roomNumber,
+      bedNumber: preBed?.bedNumber,
+      bedIdentifier: preBedLabel,
+      floor: preRoom?.floor,
+      roomType: preRawType,
+      monthlyTariff: preResolvedTariff,
       paidUntil: resolvedPaidUntilForSync,
       nextPaymentDueDate: resolvedPaidUntilForSync,
       nextPaymentDate: resolvedPaidUntilForSync,
       lastPaymentDate: monthPaidAmountForSync > 0 ? billingDateTimeForSync : undefined,
+      debtAmount: 0,
+      createdAt: todayStr,
+      telegramChatId: `tg_${Date.now()}`,
+      tempLogin,
+      tempPassword,
     };
 
+    // 1. Verify Supabase write BEFORE updating React UI state (zero silent failures)
+    const syncRes = await syncCreateResidentWithPlacement({
+      student: studentForSync,
+      bedId: preBed?.id,
+      initialPayments: initialPaymentsForSync,
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
+
+    // 2. Commit verified record cleanly into React state by individual ID
     setState((prev: typeof state) => {
-      let liveRoom: Room | undefined;
-      let liveBed: Bed | undefined;
-
-      if (placement?.roomId && placement?.bedId) {
-        liveRoom = prev.rooms.find((r: Room) => r.id === placement.roomId);
-        liveBed = liveRoom?.beds.find((b: Bed) => b.id === placement.bedId);
-        if (
-          !liveRoom ||
-          !liveBed ||
-          liveRoom.status === 'maintenance' ||
-          liveRoom.status === 'closed' ||
-          liveBed.status !== 'available'
-        ) {
-          return prev;
-        }
-      }
-
-      const rawType: RoomType =
-        liveRoom?.type ||
-        (resident.roomType && (resident.roomType as string) !== 'lux_plus' ? resident.roomType : 'comfort');
-      const baseTierTariff =
-        prev.settings.roomTariffs?.[rawType] ??
-        liveRoom?.priceMonthly ??
-        resident.monthlyTariff ??
-        INITIAL_SETTINGS.roomTariffs[rawType];
-      const overrideRate =
-        initialBilling?.monthlyRateOverride && initialBilling.monthlyRateOverride > 0
-          ? safeAmount(initialBilling.monthlyRateOverride)
+      const liveRoom = placement?.roomId
+        ? prev.rooms.find((r: Room) => r.id === placement.roomId)
+        : undefined;
+      const liveBed =
+        liveRoom && placement?.bedId
+          ? liveRoom.beds.find((b: Bed) => b.id === placement.bedId)
           : undefined;
-      const resolvedTariff = overrideRate ?? baseTierTariff;
-
-      const bedLabel = liveBed ? liveBed.bedIdentifier || String(liveBed.bedNumber) : undefined;
-      const contractNumber =
-        liveRoom && bedLabel ? `RC-2026/${liveRoom.roomNumber}-${bedLabel}` : undefined;
 
       const updatedRooms =
         liveRoom && liveBed
           ? prev.rooms.map((r: Room) => {
-              if (r.id !== liveRoom!.id) return r;
+              if (r.id !== liveRoom.id) return r;
               return {
                 ...r,
                 beds: r.beds.map((b: Bed) =>
-                  b.id === liveBed!.id
+                  b.id === liveBed.id
                     ? {
                         ...b,
                         status: 'occupied' as const,
@@ -1165,18 +1265,18 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : prev.rooms;
 
       const newContract: Contract | undefined =
-        liveRoom && liveBed && bedLabel && contractNumber
+        liveRoom && liveBed && preBedLabel && preContractNumber
           ? {
-              id: `cnt-${Date.now()}`,
-              contractNumber,
+              id: generateUniqueId('cnt'),
+              contractNumber: preContractNumber,
               studentId: newId,
               studentName: resident.fullName.trim(),
               passportNumber: resident.passportNumber.trim().toUpperCase(),
               roomNumber: liveRoom.roomNumber,
               bedNumber: liveBed.bedNumber,
-              bedIdentifier: bedLabel,
-              roomType: rawType,
-              tariffMonthly: resolvedTariff,
+              bedIdentifier: preBedLabel,
+              roomType: preRawType,
+              tariffMonthly: preResolvedTariff,
               startDate: todayStr,
               endDate: '2027-06-30',
               status: 'active',
@@ -1187,45 +1287,20 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const nextContracts = newContract ? [newContract, ...prev.contracts] : prev.contracts;
 
-      const billingDateTime = billingDateTimeForSync;
-      const billingDateOnly = billingDateOnlyForSync;
-      const billingTime = billingTimeForSync;
-      const billingMethod: BillingPaymentMethod = billingMethodForSync;
-      const billingNotes = billingNotesForSync;
-
-      const targetPeriod = targetPeriodForSync;
-      const rawMonthStatus = rawMonthStatusForSync;
-      const durationMonths = Math.max(1, Number(initialBilling?.durationMonths) || 1);
-      const expectedTotalForDuration = resolvedTariff * durationMonths;
-      const monthPaidAmount =
-        rawMonthStatus === 'paid'
-          ? safeAmount(initialBilling?.monthAmount) > 0
-            ? safeAmount(initialBilling?.monthAmount)
-            : expectedTotalForDuration
-          : rawMonthStatus === 'partial'
-          ? safeAmount(initialBilling?.monthAmount)
-          : 0;
-      const resolvedPaidUntil =
-        monthPaidAmount > 0
-          ? isValidIsoDate(initialBilling?.paidUntil)
-            ? initialBilling!.paidUntil!.trim()
-            : addMonthsToDateStr(billingDateTime, durationMonths)
-          : undefined;
-
       const monthsMap: Record<string, MonthlyBillingEntry> = {};
       ACADEMIC_BILLING_MONTHS.forEach((m) => {
-        if (m.period === targetPeriod && monthPaidAmount > 0) {
+        if (m.period === targetPeriodForSync && monthPaidAmountForSync > 0) {
           monthsMap[m.period] = {
             period: m.period,
-            paidAmount: monthPaidAmount,
+            paidAmount: monthPaidAmountForSync,
             status:
-              resolvedTariff > 0 && monthPaidAmount >= resolvedTariff
+              preResolvedTariff > 0 && monthPaidAmountForSync >= preResolvedTariff
                 ? 'paid'
                 : 'partial',
-            paymentDate: billingDateTime,
-            paidUntil: resolvedPaidUntil,
-            paymentMethod: billingMethod,
-            notes: billingNotes,
+            paymentDate: billingDateTimeForSync,
+            paidUntil: resolvedPaidUntilForSync || undefined,
+            paymentMethod: billingMethodForSync,
+            notes: billingNotesForSync,
             updatedAt: nowIso,
           };
         } else {
@@ -1239,8 +1314,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const newLedger: StudentBillingLedger = {
         studentId: newId,
-        ...(overrideRate ? { monthlyRateOverride: overrideRate } : {}),
-        ...(resolvedPaidUntil ? { paidUntil: resolvedPaidUntil } : {}),
+        ...(overrideRateForSync ? { monthlyRateOverride: overrideRateForSync } : {}),
+        ...(resolvedPaidUntilForSync ? { paidUntil: resolvedPaidUntilForSync } : {}),
         months: monthsMap,
         updatedAt: nowIso,
       };
@@ -1249,49 +1324,14 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         [newId]: newLedger,
       };
 
-      const initialPayments: Payment[] = [];
-      const roomNumDisplay = liveRoom?.roomNumber || '---';
-      if (monthPaidAmount > 0) {
-        initialPayments.push({
-          id: initialPaymentId,
-          studentId: newId,
-          studentName: resident.fullName.trim(),
-          floor: liveRoom?.floor,
-          roomNumber: roomNumDisplay,
-          bedLabel,
-          amount: monthPaidAmount,
-          paymentDate: billingDateTime,
-          paymentTime: billingTime,
-          date: billingDateOnly,
-          paidUntil: resolvedPaidUntil,
-          type: 'income',
-          periodMonth: targetPeriod,
-          itemRemainingAfter: Math.max(0, resolvedTariff - monthPaidAmount),
-          paymentMethod: billingMethod,
-          recordedBy: currentUserName,
-          status: 'completed',
-          notes: billingNotes,
-        });
-      }
-
-      const nextPayments = [...initialPayments, ...prev.payments].sort(comparePaymentsChronoDesc);
-
-      const baseStudent: Student = {
-        ...previewStudent,
-        roomId: liveRoom?.id,
-        bedId: liveBed?.id,
-        roomNumber: liveRoom?.roomNumber,
-        bedNumber: liveBed?.bedNumber,
-        bedIdentifier: bedLabel,
-        floor: liveRoom?.floor,
-        roomType: rawType,
-        monthlyTariff: resolvedTariff,
-        lastPaymentDate: monthPaidAmount > 0 ? billingDateTime : undefined,
-      };
+      const nextPayments = [
+        ...initialPaymentsForSync,
+        ...prev.payments.filter((p: Payment) => !initialPaymentsForSync.some((ip) => ip.id === p.id)),
+      ].sort(comparePaymentsChronoDesc);
 
       const summary = computeStudentBillingSummary({
-        entityId: baseStudent.id,
-        student: baseStudent,
+        entityId: studentForSync.id,
+        student: studentForSync,
         contract: newContract,
         rooms: updatedRooms,
         settings: prev.settings,
@@ -1299,7 +1339,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ledger: newLedger,
       });
 
-      const computedPaidUntil = summary.paidUntilDate || '';
+      const computedPaidUntil = summary.paidUntilDate || resolvedPaidUntilForSync || '';
       const expiryInfo = computePaymentExpiryInfo(computedPaidUntil);
       const computedPaymentStatus: 'paid' | 'due_soon' | 'overdue' =
         expiryInfo.status === 'overdue'
@@ -1313,7 +1353,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : 'paid';
 
       const finalStudent: Student = {
-        ...baseStudent,
+        ...studentForSync,
         monthlyTariff: summary.monthlyRate,
         debtAmount: summary.remainingBalance,
         paymentStatus: computedPaymentStatus,
@@ -1329,7 +1369,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (phoneKey.length >= 7 && normalizePhoneKey(acc.phone) === phoneKey)
       );
       const nextAccount: StoredUserAccount = {
-        id: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].id : `acct-${Date.now()}`,
+        id: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].id : generateUniqueId('acct'),
         identifier: phoneKey || tempLogin.toLowerCase(),
         login: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].login : undefined,
         phone: tempLogin,
@@ -1344,8 +1384,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? existingAccounts.map((acc, idx) => (idx === existingAccountIdx ? nextAccount : acc))
           : [nextAccount, ...existingAccounts];
 
-      const notifMessage = liveRoom && bedLabel
-        ? `${finalStudent.fullName}: ${liveRoom.roomNumber}-xona, ${bedLabel}-yotoqqa ro‘yxatga olindi.`
+      const notifMessage = liveRoom && preBedLabel
+        ? `${finalStudent.fullName}: ${liveRoom.roomNumber}-xona, ${preBedLabel}-yotoqqa ro‘yxatga olindi.`
         : `${finalStudent.fullName} rezident sifatida ro‘yxatga olindi.`;
 
       const residentNotif: NotificationItem = {
@@ -1356,12 +1396,12 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         message: notifMessage,
         titleKey: 'notifications.event.newResidentTitle',
         messageKey:
-          liveRoom && bedLabel
+          liveRoom && preBedLabel
             ? 'notifications.event.newResidentPlacedMsg'
             : 'notifications.event.newResidentMsg',
         params:
-          liveRoom && bedLabel
-            ? { name: finalStudent.fullName, room: liveRoom.roomNumber, bed: bedLabel }
+          liveRoom && preBedLabel
+            ? { name: finalStudent.fullName, room: liveRoom.roomNumber, bed: preBedLabel }
             : { name: finalStudent.fullName },
         date: nowIso,
         isRead: false,
@@ -1369,24 +1409,21 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         studentId: newId,
       };
 
-      return {
+      const nextState = {
         ...prev,
         rooms: updatedRooms,
-        students: [finalStudent, ...prev.students],
+        students: [finalStudent, ...prev.students.filter((s: Student) => s.id !== newId)],
         contracts: nextContracts,
         payments: nextPayments,
         billingLedgers: nextBillingLedgers,
         userAccounts: nextUserAccounts,
         notifications: appendUniqueNotification(prev.notifications, residentNotif),
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    await syncCreateResidentWithPlacement({
-      student: studentForSync,
-      bedId: preBed?.id,
-      initialPayments: initialPaymentsForSync,
-    });
-
+    setSyncError(null);
     addAudit(
       'Yangi rezident qo\'shildi',
       'Student',
@@ -1398,6 +1435,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
 
     return {
+      ok: true,
       student: studentForSync,
       tempLogin,
       tempPassword,
@@ -1408,39 +1446,69 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   };
 
-  const updateStudent = (id: string, updates: Partial<Student>) => {
+  const bedLabelSafe = (label: string): string => label.trim();
+
+  const updateStudent: DormContextType['updateStudent'] = async (id, updates) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to update student records.');
-      return;
+      const err = 'Security role is not permitted to update student records.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const existing = students.find((s: Student) => s.id === id);
+    const existing = stateRef.current.students.find((s: Student) => s.id === id);
+    if (!existing) {
+      return { ok: false, error: `Resident (${id}) not found.` };
+    }
+
+    const merged: Student = { ...existing, ...updates };
+    const syncRes = await syncUpsertResident(merged);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
+
     setState((prev: typeof state) => {
       const updated = prev.students.map((s: Student) => (s.id === id ? { ...s, ...updates } : s));
-      return { ...prev, students: updated };
+      const nextState = { ...prev, students: updated };
+      stateRef.current = nextState;
+      return nextState;
     });
-    if (existing) {
-      void syncUpsertResident({ ...existing, ...updates });
-    }
+
+    setSyncError(null);
     addAudit('Talaba tahrirlandi', 'Student', id, undefined, JSON.stringify(updates));
+    return { ok: true };
   };
 
-  const deleteStudent = (id: string) => {
+  const deleteStudent: DormContextType['deleteStudent'] = async (id) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to delete students.');
-      return;
+      const err = 'Security role is not permitted to delete students.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const stdForSync = students.find((s: Student) => s.id === id);
+    const liveState = stateRef.current;
+    const stdForSync = liveState.students.find((s: Student) => s.id === id);
     const linkedAppIdsForSync = new Set<string>();
     if (stdForSync?.applicationId) {
       linkedAppIdsForSync.add(stdForSync.applicationId);
     }
-    applications.forEach((a: Application) => {
+    liveState.applications.forEach((a: Application) => {
       if (a.studentId === id || (stdForSync?.applicationId && a.id === stdForSync.applicationId)) {
         linkedAppIdsForSync.add(a.id);
       }
     });
+
+    // Verify Supabase cascade delete FIRST so we never falsely remove a resident from UI
+    const syncRes = await syncDeleteResidentCascade({
+      residentId: id,
+      bedId: stdForSync?.bedId,
+      linkedAppIds: Array.from(linkedAppIdsForSync),
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
     let auditDetail = '';
     setState((prev: typeof state) => {
@@ -1461,10 +1529,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : std.fullName;
       }
 
-      // 1. Remove resident record cleanly
       const updatedStudents = prev.students.filter((s: Student) => s.id !== id);
-
-      // 2. Automatically release any assigned bed back to Available across Floors 2–5
       const updatedRooms = prev.rooms.map((r: Room) => {
         let changed = false;
         const beds = r.beds.map((b: Bed) => {
@@ -1483,12 +1548,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return changed ? { ...r, beds } : r;
       });
 
-      // 3. Remove linked applications so no orphan applicant/billing entry remains
       const updatedApplications = prev.applications.filter(
         (a: Application) => a.studentId !== id && !linkedAppIds.has(a.id)
       );
-
-      // 4. Clear linked payment entries and billing ledgers
       const updatedPayments = prev.payments.filter(
         (p: Payment) => p.studentId !== id && !linkedAppIds.has(p.studentId)
       );
@@ -1500,7 +1562,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         delete nextBillingLedgers[appId];
       });
 
-      // 5. Remove linked contracts, discipline records, and student portal accounts
       const updatedContracts = prev.contracts.filter((c: Contract) => c.studentId !== id);
       const updatedDiscipline = prev.disciplineRecords.filter((d: DisciplineRecord) => d.studentId !== id);
       const phoneKey = std?.phone ? normalizePhoneKey(std.phone) : '';
@@ -1528,8 +1589,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         disciplineRecords: updatedDiscipline,
         userAccounts: updatedUserAccounts,
       };
+      stateRef.current = nextState;
 
-      // Immediately persist updated state to localStorage
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
       } catch (e) {
@@ -1539,26 +1600,24 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return nextState;
     });
 
-    void syncDeleteResidentCascade({
-      residentId: id,
-      bedId: stdForSync?.bedId,
-      linkedAppIds: Array.from(linkedAppIdsForSync),
-    });
-
     if (activeStudentId === id) {
       setActiveStudentId('');
     }
+    setSyncError(null);
     addAudit('Rezident o‘chirildi va o‘rni bo‘shatildi', 'Student', id, auditDetail || id);
+    return { ok: true };
   };
 
-  const deleteApplication = (appId: string) => {
+  const deleteApplication: DormContextType['deleteApplication'] = async (appId) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to delete applications.');
-      return;
+      const err = 'Security role is not permitted to delete applications.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const targetAppForSync = applications.find((a: Application) => a.id === appId);
-    const linkedStudentsForSync = students.filter(
+    const liveState = stateRef.current;
+    const targetAppForSync = liveState.applications.find((a: Application) => a.id === appId);
+    const linkedStudentsForSync = liveState.students.filter(
       (s: Student) =>
         s.applicationId === appId || (targetAppForSync?.studentId && s.id === targetAppForSync.studentId)
     );
@@ -1571,6 +1630,16 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const linkedBedIdsForSync: string[] = linkedStudentsForSync
       .map((s: Student) => s.bedId)
       .filter((bid: string | undefined): bid is string => Boolean(bid));
+
+    const syncRes = await syncDeleteApplicationCascade({
+      applicationId: appId,
+      linkedStudentIds: linkedStudentIdsForSync,
+      linkedBedIds: linkedBedIdsForSync,
+    });
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
     let linkedStdIdToClear = '';
     setState((prev: typeof state) => {
@@ -1652,6 +1721,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         disciplineRecords: updatedDiscipline,
         userAccounts: updatedUserAccounts,
       };
+      stateRef.current = nextState;
 
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
@@ -1662,23 +1732,20 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return nextState;
     });
 
-    void syncDeleteApplicationCascade({
-      applicationId: appId,
-      linkedStudentIds: linkedStudentIdsForSync,
-      linkedBedIds: linkedBedIdsForSync,
-    });
-
     if (linkedStdIdToClear) {
       setActiveStudentId('');
     }
+    setSyncError(null);
     addAudit('Ariza o‘chirildi', 'Application', appId);
+    return { ok: true };
   };
 
-  const submitApplication = (appData: Omit<Application, 'id' | 'submittedAt' | 'status'>): Application => {
+  const submitApplication: DormContextType['submitApplication'] = async (appData) => {
+    const liveState = stateRef.current;
     // Generate unique Application ID in format RC-2026-XXXX
-    const existingIds = new Set(applications.map((a: Application) => a.id.toUpperCase()));
+    const existingIds = new Set(liveState.applications.map((a: Application) => a.id.toUpperCase()));
     let generatedId = '';
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 25; attempt++) {
       const randNum = Math.floor(1000 + Math.random() * 9000);
       const candidate = `RC-2026-${randNum}`;
       if (!existingIds.has(candidate)) {
@@ -1687,13 +1754,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
     if (!generatedId) {
-      generatedId = `RC-2026-${String(Date.now()).slice(-4)}`;
+      generatedId = `RC-2026-${String(Date.now()).slice(-6)}`;
     }
 
     const prefType: RoomType | undefined = appData.preferredRoomType;
     const resolvedMonthlyTariff =
       appData.monthlyTariff ??
-      (prefType ? settings.roomTariffs?.[prefType] ?? INITIAL_SETTINGS.roomTariffs[prefType] : undefined);
+      (prefType
+        ? liveState.settings.roomTariffs?.[prefType] ?? INITIAL_SETTINGS.roomTariffs[prefType]
+        : undefined);
 
     const eventIso = new Date().toISOString();
     const newApp: Application = {
@@ -1703,6 +1772,12 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       status: 'new',
       submittedAt: getCurrentLocalDateTime().replace('T', ' '),
     };
+
+    const syncRes = await syncUpsertApplication(newApp, null);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
     const appNotif: NotificationItem = {
       id: `notif-app-${newApp.id}`,
@@ -1718,37 +1793,48 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       recipientRole: 'receptionist',
     };
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      applications: [newApp, ...prev.applications],
-      notifications: appendUniqueNotification(prev.notifications, appNotif),
-    }));
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        applications: [newApp, ...prev.applications.filter((a: Application) => a.id !== newApp.id)],
+        notifications: appendUniqueNotification(prev.notifications, appNotif),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
 
-    void syncUpsertApplication(newApp, null);
+    setSyncError(null);
     addAudit('Online ariza topshirildi', 'Application', newApp.id, undefined, newApp.fullName);
-    return newApp;
+    return { ok: true, data: newApp };
   };
 
-  const reviewApplication = (id: string, status: ApplicationStatus, notes?: string): string | undefined => {
+  const reviewApplication: DormContextType['reviewApplication'] = async (id, status, notes) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to review applications.');
-      return undefined;
+      const err = 'Security role is not permitted to review applications.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const targetApp = applications.find((app: Application) => app.id === id);
-    let linkedStudentId = targetApp?.studentId;
+    const liveState = stateRef.current;
+    const targetApp = liveState.applications.find((app: Application) => app.id === id);
+    if (!targetApp) {
+      return { ok: false, error: `Application (${id}) not found.` };
+    }
+
+    let linkedStudentId = targetApp.studentId;
     let newStudentToCreate: Student | null = null;
     let existingStudentMatchId: string | undefined;
     let resolvedTempPassword: string | undefined;
     let resolvedTempLogin: string | undefined;
+    let residentToSave: Student | undefined;
 
-    if (status === 'approved' && targetApp) {
+    if (status === 'approved') {
       const targetPhoneKey = normalizePhoneKey(targetApp.phone);
       const formattedAppPhone =
         targetPhoneKey.length >= 9 ? formatUzPhoneDisplay(targetApp.phone) : targetApp.phone.trim();
       resolvedTempLogin = formattedAppPhone;
       const targetPassportLower = targetApp.passportNumber.trim().toLowerCase();
-      const existingStudent = students.find(
+      const existingStudent = liveState.students.find(
         (s: Student) =>
           s.status !== 'deleted_pending_purge' &&
           ((targetApp.studentId && s.id === targetApp.studentId) ||
@@ -1764,14 +1850,22 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           existingStudent.tempPassword?.trim() ||
           targetApp.tempPassword?.trim() ||
           generateTempPassword();
+        residentToSave = {
+          ...existingStudent,
+          status: 'active',
+          applicationId: existingStudent.applicationId || targetApp.id,
+          degreeLevel: existingStudent.degreeLevel || targetApp.degreeLevel,
+          tempLogin: existingStudent.tempLogin || resolvedTempLogin,
+          tempPassword: existingStudent.tempPassword?.trim() || resolvedTempPassword,
+        };
       } else {
         const prefType: RoomType = targetApp.preferredRoomType || 'comfort';
         const resolvedTariff =
           targetApp.monthlyTariff ??
-          settings.roomTariffs?.[prefType] ??
+          liveState.settings.roomTariffs?.[prefType] ??
           INITIAL_SETTINGS.roomTariffs[prefType] ??
           1200000;
-        const newStudentId = `std-${Date.now()}`;
+        const newStudentId = generateUniqueId('std');
         linkedStudentId = newStudentId;
         resolvedTempPassword = targetApp.tempPassword?.trim() || generateTempPassword();
         newStudentToCreate = {
@@ -1801,9 +1895,28 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           tempLogin: formattedAppPhone,
           tempPassword: resolvedTempPassword,
         };
+        residentToSave = newStudentToCreate;
       }
     }
 
+    // 1. Verify application status update in Supabase FIRST
+    const appUpdateRes = await syncUpdateApplication(id, { status });
+    if (!appUpdateRes.ok) {
+      setSyncError(appUpdateRes.error);
+      return { ok: false, error: appUpdateRes.error };
+    }
+
+    // 2. If approved, verify resident upsert in Supabase (rollback app status if resident save fails)
+    if (status === 'approved' && residentToSave) {
+      const resUpsert = await syncUpsertResident(residentToSave);
+      if (!resUpsert.ok) {
+        await syncUpdateApplication(id, { status: targetApp.status });
+        setSyncError(resUpsert.error);
+        return { ok: false, error: resUpsert.error };
+      }
+    }
+
+    // 3. Commit verified changes to React state
     setState((prev: typeof state) => {
       let updatedStudents = prev.students;
       let nextBillingLedgers: Record<string, StudentBillingLedger> = {
@@ -1811,7 +1924,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       let nextPayments = prev.payments;
 
-      if (status === 'approved' && targetApp && linkedStudentId) {
+      if (status === 'approved' && linkedStudentId) {
         if (nextBillingLedgers[targetApp.id] && !nextBillingLedgers[linkedStudentId]) {
           nextBillingLedgers = {
             ...nextBillingLedgers,
@@ -1909,66 +2022,55 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return app;
       });
 
-      return {
+      const nextState = {
         ...prev,
         applications: updated,
         students: updatedStudents,
         billingLedgers: nextBillingLedgers,
         payments: nextPayments,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    void (async () => {
-      await syncUpdateApplication(id, { status });
-      if (status === 'approved' && targetApp && linkedStudentId) {
-        const existingStd = existingStudentMatchId
-          ? students.find((s: Student) => s.id === existingStudentMatchId)
-          : undefined;
-        const residentToSave: Student | undefined = existingStd
-          ? {
-              ...existingStd,
-              status: 'active',
-              applicationId: existingStd.applicationId || targetApp.id,
-              degreeLevel: existingStd.degreeLevel || targetApp.degreeLevel,
-              tempLogin: existingStd.tempLogin || resolvedTempLogin,
-              tempPassword: existingStd.tempPassword?.trim() || resolvedTempPassword,
-            }
-          : newStudentToCreate || undefined;
-        if (residentToSave) {
-          await syncUpsertResident(residentToSave);
-        }
-      }
-    })();
-
+    setSyncError(null);
     addAudit(`Ariza ko'rib chiqildi (${status})`, 'Application', id, undefined, notes);
-    return linkedStudentId;
+    return { ok: true, studentId: linkedStudentId };
   };
 
-  const assignBed = async (
-    studentId: string,
-    roomId: string,
-    bedId: string,
-    initialBilling?: InitialBillingSetup
-  ): Promise<{ tempLogin: string; tempPassword: string; roomNumber: string; bedLabel: string } | null> => {
+  const assignBed: DormContextType['assignBed'] = async (
+    studentId,
+    roomId,
+    bedId,
+    initialBilling
+  ) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to assign beds.');
-      return null;
+      const err = 'Security role is not permitted to assign beds.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const targetStudent: Student | undefined = students.find((s: Student) => s.id === studentId);
-    const targetRoom: Room | undefined = rooms.find((r: Room) => r.id === roomId);
-    if (!targetStudent || !targetRoom) return null;
+    const liveState = stateRef.current;
+    const targetStudent: Student | undefined = liveState.students.find((s: Student) => s.id === studentId);
+    const targetRoom: Room | undefined = liveState.rooms.find((r: Room) => r.id === roomId);
+    if (!targetStudent || !targetRoom) {
+      return { ok: false, error: 'Rezident yoki xona topilmadi.' };
+    }
 
     const targetBed: Bed | undefined = targetRoom.beds.find((b: Bed) => b.id === bedId);
-    if (!targetBed) return null;
+    if (!targetBed) {
+      return { ok: false, error: 'Tanlangan yotoq topilmadi.' };
+    }
 
     if (targetBed.status === 'occupied' && targetBed.studentId && targetBed.studentId !== studentId) {
-      console.warn('Cannot assign student: this bed is already occupied by another student.');
-      return null;
+      const err = 'Tanlangan yotoq allaqachon boshqa rezident tomonidan band qilingan.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
     if (targetBed.status === 'maintenance' || targetRoom.status === 'maintenance' || targetRoom.status === 'closed') {
-      console.warn('Cannot assign student: bed or room is under maintenance.');
-      return null;
+      const err = 'Tanlangan yotoq yoki xona texnik xizmatda.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
     const bedLabel = targetBed.bedIdentifier || String(targetBed.bedNumber);
@@ -1980,10 +2082,10 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const nowIso = new Date().toISOString();
     const todayStr = nowIso.slice(0, 10);
 
-    const assignPaymentId = `PAY-${Date.now() + 1}-MO`;
+    const assignPaymentId = generateUniqueId('PAY');
     const oldBedIdForSync = targetStudent.bedId;
     const baseTierTariffForSync =
-      settings.roomTariffs?.[targetRoom.type] ??
+      liveState.settings.roomTariffs?.[targetRoom.type] ??
       targetRoom.priceMonthly ??
       INITIAL_SETTINGS.roomTariffs[targetRoom.type];
     const overrideRateForSync =
@@ -1993,7 +2095,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const computedMonthlyTariffForSync = overrideRateForSync ?? baseTierTariffForSync;
 
     const targetPassportLowerForSync = targetStudent.passportNumber.trim().toLowerCase();
-    const matchedAppForSync = applications.find(
+    const matchedAppForSync = liveState.applications.find(
       (a: Application) =>
         a.id === targetStudent.applicationId ||
         a.studentId === targetStudent.id ||
@@ -2054,7 +2156,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const existingPaidUntilCandidates = [
       targetStudent.paidUntil,
-      billingLedgers[targetStudent.id]?.paidUntil,
+      (liveState.billingLedgers || {})[targetStudent.id]?.paidUntil,
       resolvedPaidUntilForSync,
     ]
       .filter((d): d is string => Boolean(d && isValidIsoDate(d)))
@@ -2083,6 +2185,22 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       tempPassword,
     };
 
+    // 1. Verify full Supabase placement flow BEFORE mutating UI state
+    const syncRes = await syncAssignBedFlow({
+      student: studentForSync,
+      newBedId: bedId,
+      oldBedId: oldBedIdForSync,
+      applicationId: matchedAppForSync?.id || targetStudent.applicationId,
+      initialPayments: initialPaymentsForSync,
+      replacedPeriod: replacedPeriodForSync,
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
+
+    // 2. Commit verified changes to React state
     setState((prev: typeof state) => {
       const liveStudent: Student | undefined = prev.students.find((s: Student) => s.id === studentId);
       const liveRoom: Room | undefined = prev.rooms.find((r: Room) => r.id === roomId);
@@ -2091,8 +2209,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!liveBed) return prev;
 
       const oldBedId = liveStudent.bedId;
-
-      // Update room/bed
       const updatedRooms = prev.rooms.map((r: Room) => {
         let roomChanged = false;
         const beds = r.beds.map((b: Bed) => {
@@ -2121,17 +2237,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return roomChanged ? { ...r, beds } : r;
       });
 
-      const baseTierTariff =
-        prev.settings.roomTariffs?.[liveRoom.type] ??
-        liveRoom.priceMonthly ??
-        INITIAL_SETTINGS.roomTariffs[liveRoom.type];
-      const overrideRate =
-        initialBilling?.monthlyRateOverride && initialBilling.monthlyRateOverride > 0
-          ? safeAmount(initialBilling.monthlyRateOverride)
-          : undefined;
-      const computedMonthlyTariff = overrideRate ?? baseTierTariff;
-
-      // Find linked application (by studentId, applicationId, phone, or passport)
       const livePhoneKey = normalizePhoneKey(liveStudent.phone);
       const livePassportLower = liveStudent.passportNumber.trim().toLowerCase();
       const matchedApp = prev.applications.find(
@@ -2142,7 +2247,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (livePassportLower && a.passportNumber.trim().toLowerCase() === livePassportLower)
       );
 
-      // Migrate any billing ledger & payments recorded under matchedApp.id before student assignment
       const nextBillingLedgers: Record<string, StudentBillingLedger> = {
         ...(prev.billingLedgers || {}),
       };
@@ -2168,34 +2272,14 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         );
       }
 
-      // Initialize or update 12-month billing ledger if initialBilling provided (or initialize empty ledger)
       const existingLedger = nextBillingLedgers[liveStudent.id];
       if (initialBilling) {
         const billingDateTime = ensureDateTimeValue(initialBilling.paymentDate);
-        const billingDateOnly = extractDatePart(billingDateTime) || todayStr;
-        const billingTime = extractTimePart(billingDateTime);
         const billingMethod: BillingPaymentMethod =
           normalizeBillingMethod(initialBilling.paymentMethod) || 'cash';
         const billingNotes = initialBilling.notes?.trim() || undefined;
-
-        const targetPeriod = initialBilling.initialPeriod || getCurrentBillingPeriod();
-        const rawMonthStatus = initialBilling.monthStatus || 'pending';
-        const durationMonths = Math.max(1, Number(initialBilling.durationMonths) || 1);
-        const expectedTotalForDuration = computedMonthlyTariff * durationMonths;
-        const monthPaid =
-          rawMonthStatus === 'paid'
-            ? safeAmount(initialBilling.monthAmount) > 0
-              ? safeAmount(initialBilling.monthAmount)
-              : expectedTotalForDuration
-            : rawMonthStatus === 'partial'
-            ? safeAmount(initialBilling.monthAmount)
-            : 0;
-        const resolvedPaidUntil =
-          monthPaid > 0
-            ? isValidIsoDate(initialBilling.paidUntil)
-              ? initialBilling.paidUntil!.trim()
-              : addMonthsToDateStr(billingDateTime, durationMonths)
-            : undefined;
+        const targetPeriod = replacedPeriodForSync || getCurrentBillingPeriod();
+        const monthPaid = initialPaymentsForSync.reduce((acc, p) => acc + safeAmount(p.amount), 0);
 
         const monthsMap: Record<string, MonthlyBillingEntry> = {};
         ACADEMIC_BILLING_MONTHS.forEach((m) => {
@@ -2207,11 +2291,11 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
               status:
                 monthPaid === 0
                   ? 'pending'
-                  : computedMonthlyTariff > 0 && monthPaid >= computedMonthlyTariff
+                  : computedMonthlyTariffForSync > 0 && monthPaid >= computedMonthlyTariffForSync
                   ? 'paid'
                   : 'partial',
               paymentDate: monthPaid > 0 ? billingDateTime : prior?.paymentDate,
-              paidUntil: monthPaid > 0 ? resolvedPaidUntil : prior?.paidUntil,
+              paidUntil: monthPaid > 0 ? resolvedPaidUntilForSync : prior?.paidUntil,
               paymentMethod: monthPaid > 0 ? billingMethod : prior?.paymentMethod,
               notes: monthPaid > 0 ? billingNotes : prior?.notes,
               updatedAt: nowIso,
@@ -2226,15 +2310,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
 
         const nextLedgerPaidUntil =
-          resolvedPaidUntil &&
-          (!existingLedger?.paidUntil || resolvedPaidUntil >= existingLedger.paidUntil)
-            ? resolvedPaidUntil
+          resolvedPaidUntilForSync &&
+          (!existingLedger?.paidUntil || resolvedPaidUntilForSync >= existingLedger.paidUntil)
+            ? resolvedPaidUntilForSync
             : existingLedger?.paidUntil;
 
         nextBillingLedgers[liveStudent.id] = {
           studentId: liveStudent.id,
-          ...(overrideRate
-            ? { monthlyRateOverride: overrideRate }
+          ...(overrideRateForSync
+            ? { monthlyRateOverride: overrideRateForSync }
             : existingLedger?.monthlyRateOverride
             ? { monthlyRateOverride: existingLedger.monthlyRateOverride }
             : {}),
@@ -2243,35 +2327,10 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           updatedAt: nowIso,
         };
 
-        const syncedEntries: Payment[] = [];
-        if (monthPaid > 0) {
-          syncedEntries.push({
-            id: assignPaymentId,
-            studentId: liveStudent.id,
-            studentName: liveStudent.fullName,
-            floor: liveRoom.floor,
-            roomNumber: liveRoom.roomNumber,
-            bedLabel,
-            amount: monthPaid,
-            paymentDate: billingDateTime,
-            paymentTime: billingTime,
-            date: billingDateOnly,
-            paidUntil: resolvedPaidUntil,
-            type: 'income',
-            periodMonth: targetPeriod,
-            itemRemainingAfter: Math.max(0, computedMonthlyTariff - monthPaid),
-            paymentMethod: billingMethod,
-            recordedBy: currentUserName,
-            status: 'completed',
-            notes: billingNotes,
-          });
-        }
-
-        const periodsToReplace = new Set<string>([targetPeriod]);
         const keptPayments = nextPayments.filter(
-          (p: Payment) => !(p.studentId === liveStudent.id && periodsToReplace.has(p.periodMonth))
+          (p: Payment) => !(p.studentId === liveStudent.id && p.periodMonth === targetPeriod)
         );
-        nextPayments = [...syncedEntries, ...keptPayments].sort(comparePaymentsChronoDesc);
+        nextPayments = [...initialPaymentsForSync, ...keptPayments].sort(comparePaymentsChronoDesc);
       } else if (!existingLedger) {
         const emptyMonths: Record<string, MonthlyBillingEntry> = {};
         ACADEMIC_BILLING_MONTHS.forEach((m) => {
@@ -2288,9 +2347,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
 
-      // Create contract
       const newContract: Contract = {
-        id: `cnt-${Date.now()}`,
+        id: generateUniqueId('cnt'),
         contractNumber: `RC-2026/${liveRoom.roomNumber}-${bedLabel}`,
         studentId: liveStudent.id,
         studentName: liveStudent.fullName,
@@ -2299,7 +2357,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         bedNumber: liveBed.bedNumber,
         bedIdentifier: bedLabel,
         roomType: liveRoom.type,
-        tariffMonthly: computedMonthlyTariff,
+        tariffMonthly: computedMonthlyTariffForSync,
         startDate: todayStr,
         endDate: '2027-06-30',
         status: 'active',
@@ -2307,7 +2365,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         pdfGeneratedAt: nowIso.replace('T', ' ').slice(0, 16),
       };
 
-      // Update student with computed financial snapshot
       const updatedStudents = prev.students.map((s: Student) => {
         if (s.id === studentId) {
           const baseStudent: Student = {
@@ -2321,7 +2378,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
             bedIdentifier: bedLabel,
             floor: liveRoom.floor,
             roomType: liveRoom.type,
-            monthlyTariff: computedMonthlyTariff,
+            monthlyTariff: computedMonthlyTariffForSync,
             tempLogin,
             tempPassword,
           };
@@ -2335,7 +2392,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
             payments: nextPayments,
             ledger: nextBillingLedgers[baseStudent.id],
           });
-          const computedPaidUntil = summary.paidUntilDate || '';
+          const computedPaidUntil = summary.paidUntilDate || finalPaidUntilForSync || '';
           const expiryInfo = computePaymentExpiryInfo(computedPaidUntil);
           const computedPaymentStatus: 'paid' | 'due_soon' | 'overdue' =
             expiryInfo.status === 'overdue'
@@ -2360,7 +2417,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return s;
       });
 
-      // Update linked application status + room/bed + credentials
       const updatedApplications = prev.applications.map((a: Application) => {
         if (matchedApp && a.id === matchedApp.id) {
           return {
@@ -2371,7 +2427,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
             assignedBedNumber: Number(liveBed.bedNumber) || undefined,
             assignedBedIdentifier: bedLabel,
             preferredRoomType: a.preferredRoomType || liveRoom.type,
-            monthlyTariff: computedMonthlyTariff,
+            monthlyTariff: computedMonthlyTariffForSync,
             tempLogin,
             tempPassword,
             reviewedBy: a.reviewedBy || currentUserName,
@@ -2380,7 +2436,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return a;
       });
 
-      // Upsert hashed student credentials so temporary password works immediately on login
       const existingAccounts: StoredUserAccount[] = Array.isArray(prev.userAccounts) ? prev.userAccounts : [];
       const existingAccountIdx = existingAccounts.findIndex(
         (acc) =>
@@ -2390,7 +2445,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       );
 
       const nextAccount: StoredUserAccount = {
-        id: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].id : `acct-${Date.now()}`,
+        id: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].id : generateUniqueId('acct'),
         identifier: livePhoneKey || tempLogin.toLowerCase(),
         login: existingAccountIdx >= 0 ? existingAccounts[existingAccountIdx].login : undefined,
         phone: tempLogin,
@@ -2422,7 +2477,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         studentId: liveStudent.id,
       };
 
-      return {
+      const nextState = {
         ...prev,
         rooms: updatedRooms,
         students: updatedStudents,
@@ -2433,19 +2488,14 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         userAccounts: nextUserAccounts,
         notifications: appendUniqueNotification(prev.notifications, studentNotif),
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    await syncAssignBedFlow({
-      student: studentForSync,
-      newBedId: bedId,
-      oldBedId: oldBedIdForSync,
-      applicationId: matchedAppForSync?.id || targetStudent.applicationId,
-      initialPayments: initialPaymentsForSync,
-      replacedPeriod: replacedPeriodForSync,
-    });
-
+    setSyncError(null);
     addAudit('Talaba o\'ringa biriktirildi', 'Bed', bedId, undefined, `Student: ${studentId}, Room: ${targetRoom.roomNumber}`);
     return {
+      ok: true,
       tempLogin,
       tempPassword,
       roomNumber: targetRoom.roomNumber,
@@ -2453,54 +2503,100 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   };
 
-  const transferBed = (studentId: string, newRoomId: string, newBedId: string) => {
+  const transferBed: DormContextType['transferBed'] = async (studentId, newRoomId, newBedId) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to transfer beds.');
-      return;
+      const err = 'Security role is not permitted to transfer beds.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const std = students.find((s: Student) => s.id === studentId);
+    const liveState = stateRef.current;
+    const std = liveState.students.find((s: Student) => s.id === studentId);
+    const targetRoomForSync = liveState.rooms.find((r: Room) => r.id === newRoomId);
+    const targetBedForSync = targetRoomForSync?.beds.find((b: Bed) => b.id === newBedId);
+
+    if (!std || !targetRoomForSync || !targetBedForSync) {
+      return { ok: false, error: 'Rezident, xona yoki yotoq topilmadi.' };
+    }
+    if (
+      targetBedForSync.status === 'occupied' &&
+      targetBedForSync.studentId &&
+      targetBedForSync.studentId !== studentId
+    ) {
+      return { ok: false, error: 'Ko‘chirish imkonsiz: tanlangan yotoq allaqachon band.' };
+    }
+    if (
+      targetBedForSync.status === 'maintenance' ||
+      targetRoomForSync.status === 'maintenance' ||
+      targetRoomForSync.status === 'closed'
+    ) {
+      return { ok: false, error: 'Ko‘chirish imkonsiz: tanlangan xona yoki yotoq texnik xizmatda.' };
+    }
+
+    const roomTypeForSync = targetRoomForSync.type as RoomType;
+    const bedLabelForSync = targetBedForSync.bedIdentifier || String(targetBedForSync.bedNumber);
+    const tariffForSync =
+      liveState.settings.roomTariffs?.[roomTypeForSync] ??
+      targetRoomForSync.priceMonthly ??
+      INITIAL_SETTINGS.roomTariffs[roomTypeForSync];
+    const linkedAppForSync = liveState.applications.find(
+      (a: Application) => a.studentId === studentId || (std.applicationId && a.id === std.applicationId)
+    );
+
+    const syncRes = await syncAssignBedFlow({
+      student: {
+        ...std,
+        roomId: newRoomId,
+        bedId: newBedId,
+        roomNumber: targetRoomForSync.roomNumber,
+        bedNumber: targetBedForSync.bedNumber,
+        bedIdentifier: bedLabelForSync,
+        floor: targetRoomForSync.floor,
+        roomType: targetRoomForSync.type,
+        monthlyTariff: tariffForSync,
+      },
+      newBedId,
+      oldBedId: std.bedId,
+      applicationId: linkedAppForSync?.id || std.applicationId,
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
     setState((prev: typeof state) => {
-      if (!std) return prev;
-
-      const oldBedId = std.bedId;
+      const liveStd = prev.students.find((s: Student) => s.id === studentId);
       const targetRoom: Room | undefined = prev.rooms.find((r: Room) => r.id === newRoomId);
-      if (!targetRoom) return prev;
-      const targetBed: Bed | undefined = targetRoom.beds.find((b: Bed) => b.id === newBedId);
-      if (!targetBed) return prev;
+      const targetBed: Bed | undefined = targetRoom?.beds.find((b: Bed) => b.id === newBedId);
+      if (!liveStd || !targetRoom || !targetBed) return prev;
 
-      if (targetBed.status === 'occupied' && targetBed.studentId && targetBed.studentId !== studentId) {
-        console.warn('Cannot transfer: target bed is already occupied.');
-        return prev;
-      }
-      if (targetBed.status === 'maintenance' || targetRoom.status === 'maintenance' || targetRoom.status === 'closed') {
-        console.warn('Cannot transfer: target bed or room is under maintenance.');
-        return prev;
-      }
-
-      // Release old bed & occupy new bed
+      const oldBedId = liveStd.bedId;
       const updatedRooms = prev.rooms.map((r: Room) => {
         const updatedBeds = r.beds.map((b: Bed) => {
-          if (b.id === oldBedId) {
+          if (b.id === oldBedId && b.id !== newBedId) {
             return { ...b, status: 'available' as const, studentId: undefined, studentName: undefined };
           }
           if (b.id === newBedId) {
-            return { ...b, status: 'occupied' as const, studentId: std.id, studentName: std.fullName, assignedAt: new Date().toISOString().slice(0, 10) };
+            return {
+              ...b,
+              status: 'occupied' as const,
+              studentId: liveStd.id,
+              studentName: liveStd.fullName,
+              assignedAt: new Date().toISOString().slice(0, 10),
+            };
           }
           return b;
         });
         return { ...r, beds: updatedBeds };
       });
 
-      // Calculate authoritative monthly tariff directly from roomTariffs[room.type]
       const computedMonthlyTariff =
         prev.settings.roomTariffs?.[targetRoom.type] ??
         targetRoom.priceMonthly ??
         INITIAL_SETTINGS.roomTariffs[targetRoom.type];
-
-      // Update student's active contract with new room & bed
       const bedLabel = targetBed.bedIdentifier || String(targetBed.bedNumber);
+
       const updatedContracts = prev.contracts.map((cnt: Contract) => {
         if (cnt.studentId === studentId && cnt.status === 'active') {
           return {
@@ -2517,7 +2613,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
 
       const updatedApplications = prev.applications.map((a: Application) => {
-        if (a.studentId === studentId || (std.applicationId && a.id === std.applicationId)) {
+        if (a.studentId === studentId || (liveStd.applicationId && a.id === liveStd.applicationId)) {
           return {
             ...a,
             assignedRoomNumber: targetRoom.roomNumber,
@@ -2529,7 +2625,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return a;
       });
 
-      // Update student
       const updatedStudents = prev.students.map((s: Student) => {
         if (s.id === studentId) {
           const moved: Student = {
@@ -2563,82 +2658,59 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return s;
       });
 
-      return {
+      const nextState = {
         ...prev,
         rooms: updatedRooms,
         students: updatedStudents,
         contracts: updatedContracts,
         applications: updatedApplications,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    const targetRoomForSync = rooms.find((r: Room) => r.id === newRoomId);
-    const targetBedForSync = targetRoomForSync?.beds.find((b: Bed) => b.id === newBedId);
-    const canSyncTransfer = Boolean(
-      std &&
-        targetRoomForSync &&
-        targetBedForSync &&
-        !(targetBedForSync.status === 'occupied' && targetBedForSync.studentId && targetBedForSync.studentId !== studentId) &&
-        targetBedForSync.status !== 'maintenance' &&
-        targetRoomForSync.status !== 'maintenance' &&
-        targetRoomForSync.status !== 'closed'
-    );
-    if (canSyncTransfer && std && targetRoomForSync && targetBedForSync) {
-      const roomTypeForSync = targetRoomForSync.type as RoomType;
-      const bedLabelForSync = targetBedForSync.bedIdentifier || String(targetBedForSync.bedNumber);
-      const tariffForSync =
-        settings.roomTariffs?.[roomTypeForSync] ??
-        targetRoomForSync.priceMonthly ??
-        INITIAL_SETTINGS.roomTariffs[roomTypeForSync];
-      const linkedAppForSync = applications.find(
-        (a: Application) => a.studentId === studentId || (std.applicationId && a.id === std.applicationId)
-      );
-      void syncAssignBedFlow({
-        student: {
-          ...std,
-          roomId: newRoomId,
-          bedId: newBedId,
-          roomNumber: targetRoomForSync.roomNumber,
-          bedNumber: targetBedForSync.bedNumber,
-          bedIdentifier: bedLabelForSync,
-          floor: targetRoomForSync.floor,
-          roomType: targetRoomForSync.type,
-          monthlyTariff: tariffForSync,
-        },
-        newBedId,
-        oldBedId: std.bedId,
-        applicationId: linkedAppForSync?.id || std.applicationId,
-      });
-    }
-
-    addAudit('Talaba ko\'chirildi (Transfer)', 'Student', studentId, std?.roomNumber, `New Room`);
+    setSyncError(null);
+    addAudit('Talaba ko\'chirildi (Transfer)', 'Student', studentId, std.roomNumber, targetRoomForSync.roomNumber);
+    return { ok: true };
   };
 
-  const releaseBed = (bedId: string) => {
+  const releaseBed: DormContextType['releaseBed'] = async (bedId) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to release beds.');
-      return;
+      const err = 'Security role is not permitted to release beds.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
+    const liveState = stateRef.current;
     let releasedStudentIdForSync: string | undefined;
-    rooms.forEach((r: Room) => {
+    liveState.rooms.forEach((r: Room) => {
       r.beds.forEach((b: Bed) => {
         if (b.id === bedId) releasedStudentIdForSync = b.studentId;
       });
     });
     const affectedStudentIdsForSync: string[] = [];
     const affectedAppIdsForSync: string[] = [];
-    students.forEach((s: Student) => {
+    liveState.students.forEach((s: Student) => {
       if (s.bedId === bedId || (releasedStudentIdForSync && s.id === releasedStudentIdForSync)) {
         affectedStudentIdsForSync.push(s.id);
         if (s.applicationId) affectedAppIdsForSync.push(s.applicationId);
       }
     });
-    applications.forEach((a: Application) => {
+    liveState.applications.forEach((a: Application) => {
       if (a.studentId && affectedStudentIdsForSync.includes(a.studentId) && !affectedAppIdsForSync.includes(a.id)) {
         affectedAppIdsForSync.push(a.id);
       }
     });
+
+    const syncRes = await syncReleaseBedCascade({
+      bedId,
+      affectedStudentIds: affectedStudentIdsForSync,
+      affectedAppIds: affectedAppIdsForSync,
+    });
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
 
     setState((prev: typeof state) => {
       let releasedStudentId: string | undefined;
@@ -2701,28 +2773,33 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : c
       );
 
-      return {
+      const nextState = {
         ...prev,
         rooms: updatedRooms,
         students: updatedStudents,
         applications: updatedApplications,
         contracts: updatedContracts,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    void syncReleaseBedCascade({
-      bedId,
-      affectedStudentIds: affectedStudentIdsForSync,
-      affectedAppIds: affectedAppIdsForSync,
-    });
-
+    setSyncError(null);
     addAudit('O\'rin bo\'shatildi', 'Bed', bedId);
+    return { ok: true };
   };
 
-  const resetAllBedsToAvailable = () => {
+  const resetAllBedsToAvailable: DormContextType['resetAllBedsToAvailable'] = async () => {
     if (role !== 'owner' && role !== 'manager') {
-      console.warn('Only Owner or Manager can reset all beds.');
-      return;
+      const err = 'Only Owner or Manager can reset all beds.';
+      console.warn(err);
+      return { ok: false, error: err };
+    }
+
+    const syncRes = await syncResetAllBeds();
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
     }
 
     setState((prev: typeof state) => {
@@ -2760,35 +2837,31 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         c.status === 'active' ? { ...c, status: 'terminated' as const } : c
       );
 
-      return {
+      const nextState = {
         ...prev,
         rooms: updatedRooms,
         students: updatedStudents,
         applications: updatedApplications,
         contracts: updatedContracts,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    void syncResetAllBeds();
+    setSyncError(null);
     addAudit('Barcha o‘rinlar bo‘sh holatga qaytarildi', 'Room', 'all');
+    return { ok: true };
   };
 
   // RBAC Permission check: Only 'owner' and 'manager' can configure rooms & beds
   const canConfigureRooms = role === 'owner' || role === 'manager';
 
-  const addRoom = (roomData: {
-    floor: number;
-    roomNumber: string;
-    type?: RoomType;
-    priceMonthly?: number;
-    bedIdentifiers: string[];
-    status?: 'available' | 'maintenance' | 'closed';
-    notes?: string;
-  }): { success: boolean; error?: string; room?: Room } => {
+  const addRoom: DormContextType['addRoom'] = async (roomData) => {
     if (!canConfigureRooms) {
       return { success: false, error: 'Access denied: Only Owner or Manager can configure rooms and beds.' };
     }
 
+    const liveState = stateRef.current;
     const { floor, roomNumber, bedIdentifiers, notes } = roomData;
     if (floor < 2 || floor > 5) {
       return { success: false, error: 'Floor must be a residential floor (2, 3, 4, or 5).' };
@@ -2799,8 +2872,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Room number / identifier is required.' };
     }
 
-    // Check duplicate room on the same floor
-    const exists = rooms.some(
+    const exists = liveState.rooms.some(
       (r: Room) => r.floor === floor && r.roomNumber.toLowerCase() === exactRoomNumber.toLowerCase()
     );
     if (exists) {
@@ -2810,28 +2882,24 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!Array.isArray(bedIdentifiers) || bedIdentifiers.length === 0) {
       return { success: false, error: 'At least one bed identifier must be provided.' };
     }
-
-    // Check empty bed identifiers
     if (bedIdentifiers.some((b) => !String(b || '').trim())) {
       return { success: false, error: 'All bed identifier fields must be filled.' };
     }
 
-    // Check duplicate bed identifiers within the same room
     const normalizedBeds = bedIdentifiers.map((b) => String(b).trim().toLowerCase());
-    const uniqueBeds = new Set(normalizedBeds);
-    if (uniqueBeds.size !== normalizedBeds.length) {
+    if (new Set(normalizedBeds).size !== normalizedBeds.length) {
       return { success: false, error: 'Bed identifiers must be unique within this room.' };
     }
 
-    const roomId = `room-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const roomId = generateUniqueId('room');
     const capacity = bedIdentifiers.length;
     const roomType: RoomType = roomData.type || (capacity <= 4 ? 'lux' : capacity <= 6 ? 'comfort' : 'standard');
     const defaultTariff =
-      settings.roomTariffs?.[roomType] ?? INITIAL_SETTINGS.roomTariffs[roomType];
+      liveState.settings.roomTariffs?.[roomType] ?? INITIAL_SETTINGS.roomTariffs[roomType];
     const priceMonthly = roomData.priceMonthly || defaultTariff;
 
     const beds: Bed[] = bedIdentifiers.map((bedIdStr, idx) => ({
-      id: `bed-${roomId}-${idx + 1}-${Date.now()}`,
+      id: generateUniqueId(`bed-${idx + 1}`),
       bedNumber: idx + 1,
       bedIdentifier: String(bedIdStr).trim(),
       roomId,
@@ -2851,13 +2919,22 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       notes: notes?.trim() || undefined,
     };
 
-    // Atomic update
-    setState((prev: typeof state) => ({
-      ...prev,
-      rooms: [...prev.rooms, newRoom],
-    }));
+    const syncRes = await syncUpsertRoomAndBeds(newRoom);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { success: false, error: syncRes.error };
+    }
 
-    void syncUpsertRoomAndBeds(newRoom);
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        rooms: [...prev.rooms.filter((r: Room) => r.id !== roomId), newRoom],
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
+
+    setSyncError(null);
     addAudit(
       `Yangi xona qo'shildi (${exactRoomNumber}, ${roomType}, ${capacity} o'rin)`,
       'Room',
@@ -2869,23 +2946,13 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: true, room: newRoom };
   };
 
-  const updateRoom = (
-    roomId: string,
-    updates: {
-      floor?: number;
-      roomNumber?: string;
-      type?: RoomType;
-      priceMonthly?: number;
-      bedIdentifiers?: string[];
-      status?: 'available' | 'maintenance' | 'closed';
-      notes?: string;
-    }
-  ): { success: boolean; error?: string; room?: Room } => {
+  const updateRoom: DormContextType['updateRoom'] = async (roomId, updates) => {
     if (!canConfigureRooms) {
       return { success: false, error: 'Access denied: Only Owner or Manager can configure rooms and beds.' };
     }
 
-    const existingRoom = rooms.find((r: Room) => r.id === roomId);
+    const liveState = stateRef.current;
+    const existingRoom = liveState.rooms.find((r: Room) => r.id === roomId);
     if (!existingRoom) {
       return { success: false, error: 'Room not found.' };
     }
@@ -2897,8 +2964,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: 'Room identifier cannot be empty.' };
     }
 
-    // Check duplicate room on the target floor (excluding current room)
-    const duplicate = rooms.some(
+    const duplicate = liveState.rooms.some(
       (r: Room) => r.id !== roomId && r.floor === targetFloor && r.roomNumber.toLowerCase() === targetRoomNumber.toLowerCase()
     );
     if (duplicate) {
@@ -2907,7 +2973,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     let updatedBeds: Bed[] = [...existingRoom.beds];
 
-    // If bedIdentifiers is provided, reconcile bed records
     if (updates.bedIdentifiers !== undefined) {
       const newIds = updates.bedIdentifiers.map((b) => String(b || '').trim());
       if (newIds.length === 0) {
@@ -2917,13 +2982,11 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'All bed identifier fields must be filled.' };
       }
 
-      // Check uniqueness within the room
       const normalizedBeds = newIds.map((b) => b.toLowerCase());
       if (new Set(normalizedBeds).size !== normalizedBeds.length) {
         return { success: false, error: 'Bed identifiers must be unique within this room.' };
       }
 
-      // Check if decreasing bed count would remove an occupied bed or active student
       if (newIds.length < existingRoom.beds.length) {
         const bedsToRemove = existingRoom.beds.slice(newIds.length);
         const hasOccupied = bedsToRemove.some((b: Bed) => b.status === 'occupied' || b.studentId);
@@ -2935,7 +2998,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      // Build updated beds preserving assignments on existing positions
       updatedBeds = newIds.map((idStr, idx) => {
         const existingBed = existingRoom.beds[idx];
         if (existingBed) {
@@ -2945,9 +3007,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
             bedIdentifier: idStr,
           };
         }
-        // New bed addition
         return {
-          id: `bed-${roomId}-${idx + 1}-${Date.now()}`,
+          id: generateUniqueId(`bed-${idx + 1}`),
           bedNumber: idx + 1,
           bedIdentifier: idStr,
           roomId,
@@ -2959,7 +3020,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const newCapacity = updatedBeds.length;
     const newRoomType: RoomType = (updates.type || existingRoom.type) as RoomType;
     const resolvedTariff =
-      settings.roomTariffs?.[newRoomType] ?? INITIAL_SETTINGS.roomTariffs[newRoomType];
+      liveState.settings.roomTariffs?.[newRoomType] ?? INITIAL_SETTINGS.roomTariffs[newRoomType];
     const newPrice =
       updates.priceMonthly !== undefined
         ? updates.priceMonthly
@@ -2980,7 +3041,26 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       notes: updates.notes !== undefined ? updates.notes.trim() || undefined : existingRoom.notes,
     };
 
-    // Also update any student reference if roomNumber, floor, type, or price changed
+    const keptBedIds = new Set(updatedBeds.map((b) => b.id));
+    const removedBedIdsForSync = existingRoom.beds
+      .filter((b: Bed) => !keptBedIds.has(b.id))
+      .map((b: Bed) => b.id);
+    const affectedStudentsForSync = liveState.students
+      .filter((s: Student) => s.roomId === roomId)
+      .map((s: Student) => ({
+        ...s,
+        roomNumber: targetRoomNumber,
+        floor: targetFloor,
+        roomType: newRoomType,
+        monthlyTariff: newPrice,
+      }));
+
+    const syncRes = await syncUpsertRoomAndBeds(updatedRoom, removedBedIdsForSync, affectedStudentsForSync);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { success: false, error: syncRes.error };
+    }
+
     setState((prev: typeof state) => {
       const nextRooms = prev.rooms.map((r: Room) => (r.id === roomId ? updatedRoom : r));
       const nextStudents = prev.students.map((s: Student) => {
@@ -2995,28 +3075,16 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         return s;
       });
-      return {
+      const nextState = {
         ...prev,
         rooms: nextRooms,
         students: nextStudents,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    const keptBedIds = new Set(updatedBeds.map((b) => b.id));
-    const removedBedIdsForSync = existingRoom.beds
-      .filter((b: Bed) => !keptBedIds.has(b.id))
-      .map((b: Bed) => b.id);
-    const affectedStudentsForSync = students
-      .filter((s: Student) => s.roomId === roomId)
-      .map((s: Student) => ({
-        ...s,
-        roomNumber: targetRoomNumber,
-        floor: targetFloor,
-        roomType: newRoomType,
-        monthlyTariff: newPrice,
-      }));
-    void syncUpsertRoomAndBeds(updatedRoom, removedBedIdsForSync, affectedStudentsForSync);
-
+    setSyncError(null);
     addAudit(
       `Xona konfiguratsiyasi tahrirlandi (${targetRoomNumber})`,
       'Room',
@@ -3028,17 +3096,17 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: true, room: updatedRoom };
   };
 
-  const deleteRoom = (roomId: string): { success: boolean; error?: string } => {
+  const deleteRoom: DormContextType['deleteRoom'] = async (roomId) => {
     if (!canConfigureRooms) {
       return { success: false, error: 'Access denied: Only Owner or Manager can delete rooms.' };
     }
 
-    const room = rooms.find((r: Room) => r.id === roomId);
+    const liveState = stateRef.current;
+    const room = liveState.rooms.find((r: Room) => r.id === roomId);
     if (!room) {
       return { success: false, error: 'Room not found.' };
     }
 
-    // Safety checks: Cannot delete room if any bed is occupied or assigned
     const occupiedBed = room.beds.find((b: Bed) => b.status === 'occupied' || b.studentId);
     if (occupiedBed) {
       return {
@@ -3047,7 +3115,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
-    const activeStudentInRoom = students.find((s: Student) => s.roomId === roomId || s.roomNumber === room.roomNumber);
+    const activeStudentInRoom = liveState.students.find((s: Student) => s.roomId === roomId || s.roomNumber === room.roomNumber);
     if (activeStudentInRoom) {
       return {
         success: false,
@@ -3055,30 +3123,34 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      rooms: prev.rooms.filter((r: Room) => r.id !== roomId),
-    }));
+    const syncRes = await syncDeleteRoomAndBeds(roomId);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { success: false, error: syncRes.error };
+    }
 
-    void syncDeleteRoomAndBeds(roomId);
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        rooms: prev.rooms.filter((r: Room) => r.id !== roomId),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
+
+    setSyncError(null);
     addAudit(`Xona o'chirildi (${room.roomNumber})`, 'Room', roomId, room.roomNumber, undefined);
 
     return { success: true };
   };
 
-  const updateBed = (
-    roomId: string,
-    bedId: string,
-    updates: {
-      bedIdentifier?: string;
-      status?: 'available' | 'maintenance' | 'reserved';
-    }
-  ): { success: boolean; error?: string } => {
+  const updateBed: DormContextType['updateBed'] = async (roomId, bedId, updates) => {
     if (!canConfigureRooms) {
       return { success: false, error: 'Access denied: Only Owner or Manager can edit beds.' };
     }
 
-    const room = rooms.find((r: Room) => r.id === roomId);
+    const liveState = stateRef.current;
+    const room = liveState.rooms.find((r: Room) => r.id === roomId);
     if (!room) {
       return { success: false, error: 'Room not found.' };
     }
@@ -3103,13 +3175,18 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'Bed identifier cannot be empty.' };
       }
 
-      // Check duplicate within the same room
       const duplicate = room.beds.some(
         (b: Bed) => b.id !== bedId && b.bedIdentifier.toLowerCase() === cleanId.toLowerCase()
       );
       if (duplicate) {
         return { success: false, error: `Bed identifier "${cleanId}" already exists in room ${room.roomNumber}.` };
       }
+    }
+
+    const syncRes = await syncUpdateSingleBed(bedId, updates);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { success: false, error: syncRes.error };
     }
 
     setState((prev: typeof state) => {
@@ -3128,13 +3205,15 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       });
 
-      return {
+      const nextState = {
         ...prev,
         rooms: nextRooms,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    void syncUpdateSingleBed(bedId, updates);
+    setSyncError(null);
     addAudit(`O'rin ma'lumoti yangilandi`, 'Bed', bedId, bed.bedIdentifier, updates.bedIdentifier);
 
     return { success: true };
@@ -3190,25 +3269,25 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const recordPayment = (paymentData: {
-    studentId: string;
-    amount: number;
-    paymentDate: string;
-    paidUntil?: string;
-    periodMonth: string;
-    paymentMethod: BillingPaymentMethod;
-    notes?: string;
-    monthlyRateOverride?: number;
-  }): Payment => {
+  const recordPayment: DormContextType['recordPayment'] = async (paymentData) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to record payments.');
-      return {} as Payment;
+      const err = 'Security role is not permitted to record payments.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
-    const std = students.find((s: Student) => s.id === paymentData.studentId);
+    const liveState = stateRef.current;
+    const std = liveState.students.find((s: Student) => s.id === paymentData.studentId);
     const appEntity = !std
-      ? applications.find((a: Application) => a.id === paymentData.studentId)
+      ? liveState.applications.find((a: Application) => a.id === paymentData.studentId)
       : undefined;
+    const linkedApp = std
+      ? findLinkedApplication(std, liveState.applications)
+      : appEntity;
+    const activeCnt = std
+      ? liveState.contracts.find((c: Contract) => c.studentId === paymentData.studentId && c.status === 'active')
+      : undefined;
+
     const paymentDateTime = ensureDateTimeValue(paymentData.paymentDate);
     const paymentTime = extractTimePart(paymentDateTime);
     const paymentDateOnly = extractDatePart(paymentDateTime);
@@ -3220,21 +3299,57 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ? paymentData.paidUntil!.trim()
       : addDaysToDateStr(paymentDateTime, 30);
 
-    const roomNum = std?.roomNumber || appEntity?.assignedRoomNumber || '---';
-    const roomObj = rooms.find((r: Room) => r.id === std?.roomId || r.roomNumber === roomNum);
-    const floorNum = std?.floor || roomObj?.floor;
+    const existingEntityLedger = (liveState.billingLedgers || {})[paymentData.studentId];
+    const nextOverride =
+      paymentData.monthlyRateOverride !== undefined
+        ? paymentData.monthlyRateOverride > 0
+          ? safeAmount(paymentData.monthlyRateOverride)
+          : undefined
+        : existingEntityLedger?.monthlyRateOverride;
+
+    const ledgerForCalc: StudentBillingLedger | undefined = existingEntityLedger
+      ? {
+          ...existingEntityLedger,
+          ...(nextOverride ? { monthlyRateOverride: nextOverride } : {}),
+        }
+      : nextOverride
+      ? {
+          studentId: paymentData.studentId,
+          monthlyRateOverride: nextOverride,
+          months: {},
+          updatedAt: new Date().toISOString(),
+        }
+      : undefined;
+
+    const priorSummary = computeStudentBillingSummary({
+      entityId: paymentData.studentId,
+      student: std,
+      application: linkedApp,
+      contract: activeCnt,
+      rooms: liveState.rooms,
+      settings: liveState.settings,
+      payments: liveState.payments,
+      ledger: ledgerForCalc,
+    });
+
+    const currentMonthRow = priorSummary.months.find((m) => m.period === period);
+    const nextMonthPaid = safeAmount(currentMonthRow?.paidAmount) + cleanAmount;
+    const itemRemainingAfter = Math.max(0, priorSummary.monthlyRate - nextMonthPaid);
+
+    const roomNum = std?.roomNumber || priorSummary.room?.roomNumber || linkedApp?.assignedRoomNumber || '---';
+    const roomObj = liveState.rooms.find((r: Room) => r.id === std?.roomId || r.roomNumber === roomNum);
+    const floorNum = std?.floor ?? priorSummary.room?.floor ?? roomObj?.floor;
     const bedLabel =
       std?.bedIdentifier ||
       (std?.bedNumber ? String(std.bedNumber) : undefined) ||
-      appEntity?.assignedBedIdentifier ||
-      (appEntity?.assignedBedNumber ? String(appEntity.assignedBedNumber) : undefined);
+      linkedApp?.assignedBedIdentifier ||
+      (linkedApp?.assignedBedNumber ? String(linkedApp.assignedBedNumber) : undefined);
 
-    const newPaymentId = `PAY-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-
-    const baseReturnedPayment: Payment = {
+    const newPaymentId = generateUniqueId('PAY');
+    const persistedPayment: Payment = {
       id: newPaymentId,
       studentId: paymentData.studentId,
-      studentName: std ? std.fullName : appEntity ? appEntity.fullName : 'Noma\'lum',
+      studentName: std ? std.fullName : linkedApp ? linkedApp.fullName : 'Noma\'lum',
       floor: floorNum,
       roomNumber: roomNum,
       bedLabel,
@@ -3245,59 +3360,90 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       paidUntil: resolvedPaidUntil,
       type: 'income',
       periodMonth: period,
+      itemRemainingAfter,
       paymentMethod: normMethod,
       recordedBy: currentUserName,
       status: 'completed',
       notes: paymentData.notes?.trim() || undefined,
     };
 
+    const existingPaidUntilList = [
+      std?.paidUntil,
+      existingEntityLedger?.paidUntil,
+      resolvedPaidUntil,
+    ]
+      .filter((d): d is string => Boolean(d && isValidIsoDate(d)))
+      .sort();
+    const syncedResidentPaidUntil =
+      existingPaidUntilList.length > 0
+        ? existingPaidUntilList[existingPaidUntilList.length - 1]
+        : resolvedPaidUntil;
+
+    // 1. Verify Supabase payment insert & resident paid_until update FIRST
+    const syncRes = await syncRecordPaymentFlow({
+      payment: persistedPayment,
+      residentId: paymentData.studentId,
+      paidUntil: syncedResidentPaidUntil,
+      monthlyRate:
+        paymentData.monthlyRateOverride && paymentData.monthlyRateOverride > 0
+          ? safeAmount(paymentData.monthlyRateOverride)
+          : undefined,
+      hasResidentRecord: Boolean(std),
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
+
+    // 2. Commit verified payment cleanly into React state (never overwriting other rows)
     setState((prev: typeof state) => {
       const existingLedgers: Record<string, StudentBillingLedger> = {
         ...(prev.billingLedgers || {}),
       };
       const targetStudent = prev.students.find((s: Student) => s.id === paymentData.studentId);
-      const linkedApp = targetStudent
+      const liveLinkedApp = targetStudent
         ? findLinkedApplication(targetStudent, prev.applications)
         : prev.applications.find((a: Application) => a.id === paymentData.studentId);
-      const activeCnt = targetStudent
+      const liveActiveCnt = targetStudent
         ? prev.contracts.find((c: Contract) => c.studentId === paymentData.studentId && c.status === 'active')
         : undefined;
 
-      const existingEntityLedger = existingLedgers[paymentData.studentId];
-      const nextOverride =
+      const liveEntityLedger = existingLedgers[paymentData.studentId];
+      const liveOverride =
         paymentData.monthlyRateOverride !== undefined
           ? paymentData.monthlyRateOverride > 0
             ? safeAmount(paymentData.monthlyRateOverride)
             : undefined
-          : existingEntityLedger?.monthlyRateOverride;
+          : liveEntityLedger?.monthlyRateOverride;
 
-      const ledgerForCalc: StudentBillingLedger | undefined = existingEntityLedger
+      const liveLedgerForCalc: StudentBillingLedger | undefined = liveEntityLedger
         ? {
-            ...existingEntityLedger,
-            ...(nextOverride ? { monthlyRateOverride: nextOverride } : {}),
+            ...liveEntityLedger,
+            ...(liveOverride ? { monthlyRateOverride: liveOverride } : {}),
           }
-        : nextOverride
+        : liveOverride
         ? {
             studentId: paymentData.studentId,
-            monthlyRateOverride: nextOverride,
+            monthlyRateOverride: liveOverride,
             months: {},
             updatedAt: new Date().toISOString(),
           }
         : undefined;
 
-      const priorSummary = computeStudentBillingSummary({
+      const livePriorSummary = computeStudentBillingSummary({
         entityId: paymentData.studentId,
         student: targetStudent,
-        application: linkedApp,
-        contract: activeCnt,
+        application: liveLinkedApp,
+        contract: liveActiveCnt,
         rooms: prev.rooms,
         settings: prev.settings,
         payments: prev.payments,
-        ledger: ledgerForCalc,
+        ledger: liveLedgerForCalc,
       });
 
       const baseMonths: Record<string, MonthlyBillingEntry> = {};
-      priorSummary.months.forEach((m) => {
+      livePriorSummary.months.forEach((m) => {
         baseMonths[m.period] = {
           period: m.period,
           status: m.status,
@@ -3309,49 +3455,36 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       });
 
-      const currentMonthRow = baseMonths[period] || {
+      const liveCurrentMonth = baseMonths[period] || {
         period,
         status: 'pending' as const,
         paidAmount: 0,
       };
-      const nextMonthPaid = safeAmount(currentMonthRow.paidAmount) + cleanAmount;
-      const rate = priorSummary.monthlyRate;
-      const itemRemainingAfter = Math.max(0, rate - nextMonthPaid);
+      const liveNextMonthPaid = safeAmount(liveCurrentMonth.paidAmount) + cleanAmount;
+      const rate = livePriorSummary.monthlyRate;
       baseMonths[period] = {
         period,
-        paidAmount: nextMonthPaid,
-        status: rate > 0 && nextMonthPaid >= rate ? 'paid' : nextMonthPaid > 0 ? 'partial' : 'pending',
+        paidAmount: liveNextMonthPaid,
+        status: rate > 0 && liveNextMonthPaid >= rate ? 'paid' : liveNextMonthPaid > 0 ? 'partial' : 'pending',
         paymentDate: paymentDateTime,
         paidUntil: resolvedPaidUntil,
         paymentMethod: normMethod,
-        notes: paymentData.notes?.trim() || currentMonthRow.notes,
+        notes: paymentData.notes?.trim() || liveCurrentMonth.notes,
       };
 
-      const persistedPayment: Payment = {
-        ...baseReturnedPayment,
-        floor: targetStudent?.floor ?? priorSummary.room?.floor ?? baseReturnedPayment.floor,
-        roomNumber:
-          targetStudent?.roomNumber ||
-          priorSummary.room?.roomNumber ||
-          linkedApp?.assignedRoomNumber ||
-          baseReturnedPayment.roomNumber,
-        bedLabel:
-          targetStudent?.bedIdentifier ||
-          (targetStudent?.bedNumber ? String(targetStudent.bedNumber) : undefined) ||
-          baseReturnedPayment.bedLabel,
-        itemRemainingAfter,
-      };
-
-      const nextPayments = [persistedPayment, ...prev.payments].sort(comparePaymentsChronoDesc);
+      const nextPayments = [
+        persistedPayment,
+        ...prev.payments.filter((p: Payment) => p.id !== persistedPayment.id),
+      ].sort(comparePaymentsChronoDesc);
 
       const nextLedgerPaidUntil =
-        !existingEntityLedger?.paidUntil || resolvedPaidUntil >= existingEntityLedger.paidUntil
+        !liveEntityLedger?.paidUntil || resolvedPaidUntil >= liveEntityLedger.paidUntil
           ? resolvedPaidUntil
-          : existingEntityLedger.paidUntil;
+          : liveEntityLedger.paidUntil;
 
       const nextLedger: StudentBillingLedger = {
         studentId: paymentData.studentId,
-        ...(nextOverride ? { monthlyRateOverride: nextOverride } : {}),
+        ...(liveOverride ? { monthlyRateOverride: liveOverride } : {}),
         ...(nextLedgerPaidUntil ? { paidUntil: nextLedgerPaidUntil } : {}),
         months: baseMonths,
         updatedAt: new Date().toISOString(),
@@ -3366,14 +3499,14 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const summary = computeStudentBillingSummary({
             entityId: s.id,
             student: s,
-            application: linkedApp,
-            contract: activeCnt,
+            application: liveLinkedApp,
+            contract: liveActiveCnt,
             rooms: prev.rooms,
             settings: prev.settings,
             payments: nextPayments,
             ledger: nextLedger,
           });
-          const computedPaidUntil = summary.paidUntilDate || '';
+          const computedPaidUntil = summary.paidUntilDate || syncedResidentPaidUntil || '';
           const expiryInfo = computePaymentExpiryInfo(computedPaidUntil);
           const computedPaymentStatus: 'paid' | 'due_soon' | 'overdue' =
             expiryInfo.status === 'overdue'
@@ -3403,7 +3536,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (a.id === paymentData.studentId || (targetStudent?.applicationId && a.id === targetStudent.applicationId)) {
           return {
             ...a,
-            monthlyTariff: priorSummary.monthlyRate,
+            monthlyTariff: livePriorSummary.monthlyRate,
           };
         }
         return a;
@@ -3413,11 +3546,11 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (
           c.status === 'active' &&
           (c.studentId === paymentData.studentId ||
-            (linkedApp?.studentId && c.studentId === linkedApp.studentId))
+            (liveLinkedApp?.studentId && c.studentId === liveLinkedApp.studentId))
         ) {
           return {
             ...c,
-            tariffMonthly: priorSummary.monthlyRate,
+            tariffMonthly: livePriorSummary.monthlyRate,
           };
         }
         return c;
@@ -3428,11 +3561,11 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         eventKey: `payment:${persistedPayment.id}`,
         type: 'payment',
         title: 'To‘lov muvaffaqiyatli qabul qilindi',
-        message: `${std?.fullName || appEntity?.fullName || 'Rezident'} tomonidan ${cleanAmount.toLocaleString()} UZS to‘landi (${formatMethodLabel(normMethod, 'uz')}).`,
+        message: `${std?.fullName || linkedApp?.fullName || 'Rezident'} tomonidan ${cleanAmount.toLocaleString()} UZS to‘landi (${formatMethodLabel(normMethod, 'uz')}).`,
         titleKey: 'notifications.event.paymentReceivedTitle',
         messageKey: 'notifications.event.paymentReceivedMsg',
         params: {
-          name: std?.fullName || appEntity?.fullName || 'Rezident',
+          name: std?.fullName || linkedApp?.fullName || 'Rezident',
           amount: cleanAmount.toLocaleString(),
           method: formatMethodLabel(normMethod, 'uz'),
         },
@@ -3442,7 +3575,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         studentId: paymentData.studentId,
       };
 
-      return {
+      const nextState = {
         ...prev,
         payments: nextPayments,
         students: updatedStudents,
@@ -3451,54 +3584,35 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         billingLedgers: nextLedgers,
         notifications: appendUniqueNotification(prev.notifications, paymentNotif),
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    const existingPaidUntilList = [
-      std?.paidUntil,
-      billingLedgers[paymentData.studentId]?.paidUntil,
-      resolvedPaidUntil,
-    ]
-      .filter((d): d is string => Boolean(d && isValidIsoDate(d)))
-      .sort();
-    const syncedResidentPaidUntil =
-      existingPaidUntilList.length > 0
-        ? existingPaidUntilList[existingPaidUntilList.length - 1]
-        : resolvedPaidUntil;
-
-    void syncRecordPaymentFlow({
-      payment: baseReturnedPayment,
-      residentId: paymentData.studentId,
-      paidUntil: syncedResidentPaidUntil,
-      monthlyRate:
-        paymentData.monthlyRateOverride && paymentData.monthlyRateOverride > 0
-          ? safeAmount(paymentData.monthlyRateOverride)
-          : undefined,
-      hasResidentRecord: Boolean(std),
-    });
-
+    setSyncError(null);
     addAudit('To\'lov kiritildi', 'Payment', newPaymentId, undefined, `${cleanAmount} UZS`);
-    return baseReturnedPayment;
+    return { ok: true, data: persistedPayment };
   };
 
   // Dedicated handleAcceptPayment handler
-  const handleAcceptPayment = (studentId: string, amount: number): Payment => {
+  const handleAcceptPayment: DormContextType['handleAcceptPayment'] = async (studentId, amount) => {
+    const liveState = stateRef.current;
     const nowDateTime = getCurrentLocalDateTime();
-    const targetStudent = students.find((s: Student) => s.id === studentId);
+    const targetStudent = liveState.students.find((s: Student) => s.id === studentId);
     const linkedApp = targetStudent
-      ? findLinkedApplication(targetStudent, applications)
-      : applications.find((a: Application) => a.id === studentId);
+      ? findLinkedApplication(targetStudent, liveState.applications)
+      : liveState.applications.find((a: Application) => a.id === studentId);
     const activeCnt = targetStudent
-      ? contracts.find((c: Contract) => c.studentId === studentId && c.status === 'active')
+      ? liveState.contracts.find((c: Contract) => c.studentId === studentId && c.status === 'active')
       : undefined;
     const summary = computeStudentBillingSummary({
       entityId: studentId,
       student: targetStudent,
       application: linkedApp,
       contract: activeCnt,
-      rooms,
-      settings,
-      payments,
-      ledger: billingLedgers[studentId],
+      rooms: liveState.rooms,
+      settings: liveState.settings,
+      payments: liveState.payments,
+      ledger: (liveState.billingLedgers || {})[studentId],
     });
     const targetPeriod = summary.nextDuePeriod || getCurrentBillingPeriod();
     return recordPayment({
@@ -3511,247 +3625,264 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   };
 
-  // Authoritative Billing Ledger Editor Save (12-Month Academic Schedule + Paid-Through Date + Optional Manual Rate Override)
-  const updateStudentBillingLedger = (
-    entityId: string,
-    updates: {
-      monthlyRateOverride?: number;
-      paidUntil?: string;
-      months: Record<string, MonthlyBillingEntry>;
-    }
+  // Authoritative Billing Ledger Editor Save (Deterministic IDs + Verify-First Supabase Sync)
+  const updateStudentBillingLedger: DormContextType['updateStudentBillingLedger'] = async (
+    entityId,
+    updates
   ) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to update billing ledgers.');
-      return;
+      const err = 'Security role is not permitted to update billing ledgers.';
+      console.warn(err);
+      return { ok: false, error: err };
     }
 
+    const liveState = stateRef.current;
     const nowIso = new Date().toISOString();
     const nowDateTime = getCurrentLocalDateTime();
 
-    setState((prev: typeof state) => {
-      const targetStudent: Student | undefined = prev.students.find((s: Student) => s.id === entityId);
-      const targetApp: Application | undefined = targetStudent
-        ? findLinkedApplication(targetStudent, prev.applications)
-        : prev.applications.find((a: Application) => a.id === entityId);
-      const activeCnt: Contract | undefined = targetStudent
-        ? prev.contracts.find((c: Contract) => c.studentId === targetStudent.id && c.status === 'active')
+    const targetStudent: Student | undefined = liveState.students.find((s: Student) => s.id === entityId);
+    const targetApp: Application | undefined = targetStudent
+      ? findLinkedApplication(targetStudent, liveState.applications)
+      : liveState.applications.find((a: Application) => a.id === entityId);
+    const activeCnt: Contract | undefined = targetStudent
+      ? liveState.contracts.find((c: Contract) => c.studentId === targetStudent.id && c.status === 'active')
+      : undefined;
+
+    const displayName = targetStudent?.fullName || targetApp?.fullName || 'Rezident';
+    const displayRoom = targetStudent?.roomNumber || targetApp?.assignedRoomNumber || '---';
+    const roomObj = liveState.rooms.find(
+      (r: Room) => r.id === targetStudent?.roomId || r.roomNumber === displayRoom
+    );
+    const displayFloor = targetStudent?.floor ?? roomObj?.floor;
+    const displayBedLabel =
+      targetStudent?.bedIdentifier ||
+      (targetStudent?.bedNumber ? String(targetStudent.bedNumber) : undefined) ||
+      targetApp?.assignedBedIdentifier ||
+      (targetApp?.assignedBedNumber ? String(targetApp.assignedBedNumber) : undefined);
+
+    const sanitizedOverride =
+      updates.monthlyRateOverride !== undefined &&
+      Number.isFinite(updates.monthlyRateOverride) &&
+      updates.monthlyRateOverride > 0
+        ? safeAmount(updates.monthlyRateOverride)
         : undefined;
 
-      const displayName = targetStudent?.fullName || targetApp?.fullName || 'Rezident';
-      const displayRoom = targetStudent?.roomNumber || targetApp?.assignedRoomNumber || '---';
-      const roomObj = prev.rooms.find(
-        (r: Room) => r.id === targetStudent?.roomId || r.roomNumber === displayRoom
-      );
-      const displayFloor = targetStudent?.floor ?? roomObj?.floor;
-      const displayBedLabel =
-        targetStudent?.bedIdentifier ||
-        (targetStudent?.bedNumber ? String(targetStudent.bedNumber) : undefined) ||
-        targetApp?.assignedBedIdentifier ||
-        (targetApp?.assignedBedNumber ? String(targetApp.assignedBedNumber) : undefined);
-
-      const sanitizedOverride =
-        updates.monthlyRateOverride !== undefined &&
-        Number.isFinite(updates.monthlyRateOverride) &&
-        updates.monthlyRateOverride > 0
-          ? safeAmount(updates.monthlyRateOverride)
+    const sanitizedMonths: Record<string, MonthlyBillingEntry> = {};
+    ACADEMIC_BILLING_MONTHS.forEach((m) => {
+      const raw = updates.months[m.period];
+      const status = raw?.status || 'pending';
+      const paidAmount = status === 'pending' ? 0 : safeAmount(raw?.paidAmount);
+      const pDateTime = status === 'pending' ? undefined : ensureDateTimeValue(raw?.paymentDate);
+      const pUntil =
+        status === 'pending'
+          ? undefined
+          : isValidIsoDate(raw?.paidUntil)
+          ? raw!.paidUntil!.trim()
+          : pDateTime
+          ? addDaysToDateStr(pDateTime, 30)
           : undefined;
-
-      const sanitizedMonths: Record<string, MonthlyBillingEntry> = {};
-      ACADEMIC_BILLING_MONTHS.forEach((m) => {
-        const raw = updates.months[m.period];
-        const status = raw?.status || 'pending';
-        const paidAmount = status === 'pending' ? 0 : safeAmount(raw?.paidAmount);
-        const pDateTime = status === 'pending' ? undefined : ensureDateTimeValue(raw?.paymentDate);
-        const pUntil =
-          status === 'pending'
-            ? undefined
-            : isValidIsoDate(raw?.paidUntil)
-            ? raw!.paidUntil!.trim()
-            : pDateTime
-            ? addDaysToDateStr(pDateTime, 30)
-            : undefined;
-        sanitizedMonths[m.period] = {
-          period: m.period,
-          status,
-          ...(raw?.scheduledAmount && raw.scheduledAmount > 0
-            ? { scheduledAmount: safeAmount(raw.scheduledAmount) }
-            : {}),
-          paidAmount,
-          paymentDate: pDateTime,
-          paidUntil: pUntil,
-          paymentMethod: status === 'pending' ? undefined : (normalizeBillingMethod(raw?.paymentMethod) || 'cash'),
-          notes: raw?.notes?.trim() || undefined,
-        };
-      });
-
-      const explicitLedgerPaidUntil = isValidIsoDate(updates.paidUntil)
-        ? updates.paidUntil!.trim()
-        : undefined;
-
-      const nextLedger: StudentBillingLedger = {
-        studentId: entityId,
-        ...(sanitizedOverride ? { monthlyRateOverride: sanitizedOverride } : {}),
-        ...(explicitLedgerPaidUntil ? { paidUntil: explicitLedgerPaidUntil } : {}),
-        months: sanitizedMonths,
-        updatedAt: nowIso,
+      sanitizedMonths[m.period] = {
+        period: m.period,
+        status,
+        ...(raw?.scheduledAmount && raw.scheduledAmount > 0
+          ? { scheduledAmount: safeAmount(raw.scheduledAmount) }
+          : {}),
+        paidAmount,
+        paymentDate: pDateTime,
+        paidUntil: pUntil,
+        paymentMethod: status === 'pending' ? undefined : (normalizeBillingMethod(raw?.paymentMethod) || 'cash'),
+        notes: raw?.notes?.trim() || undefined,
       };
+    });
 
-      const nextLedgers: Record<string, StudentBillingLedger> = {
-        ...(prev.billingLedgers || {}),
-        [entityId]: nextLedger,
-      };
+    const explicitLedgerPaidUntil = isValidIsoDate(updates.paidUntil)
+      ? updates.paidUntil!.trim()
+      : undefined;
 
-      const prelimSummary = computeStudentBillingSummary({
-        entityId,
-        student: targetStudent,
-        application: targetApp,
-        contract: activeCnt,
-        rooms: prev.rooms,
-        settings: prev.settings,
-        payments: prev.payments,
-        ledger: nextLedger,
-      });
-      const effectiveRate = prelimSummary.monthlyRate;
+    const nextLedger: StudentBillingLedger = {
+      studentId: entityId,
+      ...(sanitizedOverride ? { monthlyRateOverride: sanitizedOverride } : {}),
+      ...(explicitLedgerPaidUntil ? { paidUntil: explicitLedgerPaidUntil } : {}),
+      months: sanitizedMonths,
+      updatedAt: nowIso,
+    };
 
-      const managedPeriods = new Set<string>(ACADEMIC_BILLING_MONTHS.map((m) => m.period));
-      const preservedPayments = prev.payments.filter(
-        (p: Payment) => !(p.studentId === entityId && managedPeriods.has(p.periodMonth))
+    const prelimSummary = computeStudentBillingSummary({
+      entityId,
+      student: targetStudent,
+      application: targetApp,
+      contract: activeCnt,
+      rooms: liveState.rooms,
+      settings: liveState.settings,
+      payments: liveState.payments,
+      ledger: nextLedger,
+    });
+    const effectiveRate = prelimSummary.monthlyRate;
+
+    // Build deterministic reconciled payments ONCE so Supabase and local state share identical row IDs
+    const managedPeriods = new Set<string>(ACADEMIC_BILLING_MONTHS.map((m) => m.period));
+    const deterministicManagedPayments: Payment[] = [];
+    const paidUntilCandidates: string[] = [];
+    if (explicitLedgerPaidUntil) {
+      paidUntilCandidates.push(explicitLedgerPaidUntil);
+    }
+
+    ACADEMIC_BILLING_MONTHS.forEach((m) => {
+      const entry = sanitizedMonths[m.period];
+      if (!entry || entry.status === 'pending' || entry.paidAmount <= 0) {
+        return;
+      }
+
+      const expectedRate =
+        entry.scheduledAmount && entry.scheduledAmount > 0 ? entry.scheduledAmount : effectiveRate;
+      const itemRemAfter = Math.max(0, expectedRate - entry.paidAmount);
+      const pDateTime = ensureDateTimeValue(entry.paymentDate || nowDateTime);
+      const pTime = extractTimePart(pDateTime);
+      const pDateOnly = extractDatePart(pDateTime);
+      const pUntil = isValidIsoDate(entry.paidUntil)
+        ? entry.paidUntil!.trim()
+        : addDaysToDateStr(pDateTime, 30);
+      if (isValidIsoDate(pUntil)) {
+        paidUntilCandidates.push(pUntil);
+      }
+
+      const existingPeriodRows = liveState.payments.filter(
+        (p: Payment) =>
+          p.studentId === entityId &&
+          p.periodMonth === m.period &&
+          p.status === 'completed'
+      );
+      const existingSum = existingPeriodRows.reduce(
+        (s: number, p: Payment) => s + safeAmount(p.amount),
+        0
       );
 
-      const syncedPayments: Payment[] = [];
-      let txCounter = 0;
-
-      const reconcilePeriodTransactions = (params: {
-        period: string;
-        targetPaid: number;
-        targetExpected: number;
-        status: string;
-        paymentDate?: string;
-        paidUntil?: string;
-        paymentMethod?: BillingPaymentMethod;
-        notes?: string;
-      }) => {
-        const existingPeriodRows = prev.payments.filter(
-          (p: Payment) =>
-            p.studentId === entityId &&
-            p.periodMonth === params.period &&
-            p.status === 'completed'
-        );
-        const existingSum = existingPeriodRows.reduce((s: number, p: Payment) => s + safeAmount(p.amount), 0);
-
-        if (params.status === 'pending' || params.targetPaid <= 0) {
-          return;
-        }
-
-        const itemRemAfter = Math.max(0, params.targetExpected - params.targetPaid);
-        const pDateTime = ensureDateTimeValue(params.paymentDate || nowDateTime);
-        const pTime = extractTimePart(pDateTime);
-        const pDateOnly = extractDatePart(pDateTime);
-        const pUntil = isValidIsoDate(params.paidUntil)
-          ? params.paidUntil!.trim()
-          : addDaysToDateStr(pDateTime, 30);
-
-        if (existingPeriodRows.length > 0 && existingSum === params.targetPaid) {
-          existingPeriodRows.forEach((p: Payment) => {
-            syncedPayments.push({
-              ...p,
-              floor: p.floor ?? displayFloor,
-              roomNumber: p.roomNumber || displayRoom,
-              bedLabel: p.bedLabel ?? displayBedLabel,
-              paidUntil: isValidIsoDate(params.paidUntil) ? params.paidUntil!.trim() : p.paidUntil || pUntil,
-            });
+      if (existingPeriodRows.length > 0 && existingSum === entry.paidAmount) {
+        existingPeriodRows.forEach((p: Payment) => {
+          deterministicManagedPayments.push({
+            ...p,
+            floor: p.floor ?? displayFloor,
+            roomNumber: p.roomNumber || displayRoom,
+            bedLabel: p.bedLabel ?? displayBedLabel,
+            paidUntil: isValidIsoDate(entry.paidUntil) ? entry.paidUntil!.trim() : p.paidUntil || pUntil,
           });
-          return;
-        }
-
-        if (existingPeriodRows.length > 0 && params.targetPaid > existingSum) {
-          existingPeriodRows.forEach((p: Payment) => {
-            syncedPayments.push({
-              ...p,
-              floor: p.floor ?? displayFloor,
-              roomNumber: p.roomNumber || displayRoom,
-              bedLabel: p.bedLabel ?? displayBedLabel,
-            });
+        });
+      } else if (existingPeriodRows.length > 0 && entry.paidAmount > existingSum) {
+        existingPeriodRows.forEach((p: Payment) => {
+          deterministicManagedPayments.push({
+            ...p,
+            floor: p.floor ?? displayFloor,
+            roomNumber: p.roomNumber || displayRoom,
+            bedLabel: p.bedLabel ?? displayBedLabel,
           });
-          const delta = params.targetPaid - existingSum;
-          txCounter += 1;
-          syncedPayments.push({
-            id: `PAY-${Date.now() + txCounter}-${params.period.slice(-2).toUpperCase()}`,
-            studentId: entityId,
-            studentName: displayName,
-            floor: displayFloor,
-            roomNumber: displayRoom,
-            bedLabel: displayBedLabel,
-            amount: delta,
-            paymentDate: pDateTime,
-            paymentTime: pTime,
-            date: pDateOnly,
-            paidUntil: pUntil,
-            type: 'income',
-            periodMonth: params.period,
-            itemRemainingAfter: itemRemAfter,
-            paymentMethod: params.paymentMethod || 'cash',
-            recordedBy: currentUserName,
-            status: 'completed',
-            notes: params.notes,
-          });
-          return;
-        }
-
-        txCounter += 1;
-        syncedPayments.push({
-          id: `PAY-${Date.now() + txCounter}-${params.period.slice(-2).toUpperCase()}`,
+        });
+        const delta = entry.paidAmount - existingSum;
+        deterministicManagedPayments.push({
+          id: generateUniqueId(`PAY-${m.period.slice(-2).toUpperCase()}`),
           studentId: entityId,
           studentName: displayName,
           floor: displayFloor,
           roomNumber: displayRoom,
           bedLabel: displayBedLabel,
-          amount: params.targetPaid,
+          amount: delta,
           paymentDate: pDateTime,
           paymentTime: pTime,
           date: pDateOnly,
           paidUntil: pUntil,
           type: 'income',
-          periodMonth: params.period,
+          periodMonth: m.period,
           itemRemainingAfter: itemRemAfter,
-          paymentMethod: params.paymentMethod || 'cash',
+          paymentMethod: entry.paymentMethod || 'cash',
           recordedBy: currentUserName,
           status: 'completed',
-          notes: params.notes,
+          notes: entry.notes,
         });
+      } else {
+        deterministicManagedPayments.push({
+          id: generateUniqueId(`PAY-${m.period.slice(-2).toUpperCase()}`),
+          studentId: entityId,
+          studentName: displayName,
+          floor: displayFloor,
+          roomNumber: displayRoom,
+          bedLabel: displayBedLabel,
+          amount: entry.paidAmount,
+          paymentDate: pDateTime,
+          paymentTime: pTime,
+          date: pDateOnly,
+          paidUntil: pUntil,
+          type: 'income',
+          periodMonth: m.period,
+          itemRemainingAfter: itemRemAfter,
+          paymentMethod: entry.paymentMethod || 'cash',
+          recordedBy: currentUserName,
+          status: 'completed',
+          notes: entry.notes,
+        });
+      }
+    });
+
+    // Also keep any non-academic-period historical payments for this resident so diff-sync never deletes them
+    const nonManagedResidentPayments = liveState.payments.filter(
+      (p: Payment) => p.studentId === entityId && !managedPeriods.has(p.periodMonth)
+    );
+    const allResidentPaymentsToKeep = [
+      ...deterministicManagedPayments,
+      ...nonManagedResidentPayments,
+    ];
+
+    paidUntilCandidates.sort();
+    const resolvedLedgerPaidUntil =
+      paidUntilCandidates.length > 0
+        ? paidUntilCandidates[paidUntilCandidates.length - 1]
+        : '';
+
+    // 1. Verify safe diff-upsert in Supabase FIRST (never deletes before upsert succeeds)
+    const syncRes = await syncReplaceResidentPayments({
+      residentId: entityId,
+      payments: allResidentPaymentsToKeep,
+      paidUntil: resolvedLedgerPaidUntil,
+      monthlyRate: sanitizedOverride,
+      hasResidentRecord: Boolean(targetStudent),
+    });
+
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
+    }
+
+    // 2. Commit the EXACT verified payment rows & ledger to React state
+    setState((prev: typeof state) => {
+      const preservedPayments = prev.payments.filter(
+        (p: Payment) => !(p.studentId === entityId && managedPeriods.has(p.periodMonth))
+      );
+      const nextPayments = [...deterministicManagedPayments, ...preservedPayments].sort(
+        comparePaymentsChronoDesc
+      );
+      const nextLedgers: Record<string, StudentBillingLedger> = {
+        ...(prev.billingLedgers || {}),
+        [entityId]: nextLedger,
       };
 
-      ACADEMIC_BILLING_MONTHS.forEach((m) => {
-        const entry = sanitizedMonths[m.period];
-        if (entry) {
-          const expectedRate = entry.scheduledAmount && entry.scheduledAmount > 0 ? entry.scheduledAmount : effectiveRate;
-          reconcilePeriodTransactions({
-            period: m.period,
-            targetPaid: entry.paidAmount,
-            targetExpected: expectedRate,
-            status: entry.status,
-            paymentDate: entry.paymentDate,
-            paidUntil: entry.paidUntil,
-            paymentMethod: entry.paymentMethod,
-            notes: entry.notes,
-          });
-        }
-      });
-
-      const nextPayments = [...syncedPayments, ...preservedPayments].sort(comparePaymentsChronoDesc);
+      const liveTargetStudent = prev.students.find((s: Student) => s.id === entityId);
+      const liveTargetApp = liveTargetStudent
+        ? findLinkedApplication(liveTargetStudent, prev.applications)
+        : prev.applications.find((a: Application) => a.id === entityId);
+      const liveActiveCnt = liveTargetStudent
+        ? prev.contracts.find((c: Contract) => c.studentId === liveTargetStudent.id && c.status === 'active')
+        : undefined;
 
       const summary = computeStudentBillingSummary({
         entityId,
-        student: targetStudent,
-        application: targetApp,
-        contract: activeCnt,
+        student: liveTargetStudent,
+        application: liveTargetApp,
+        contract: liveActiveCnt,
         rooms: prev.rooms,
         settings: prev.settings,
         payments: nextPayments,
         ledger: nextLedger,
       });
 
-      const computedPaidUntil = summary.paidUntilDate || '';
+      const computedPaidUntil = summary.paidUntilDate || resolvedLedgerPaidUntil || '';
       const expiryInfo = computePaymentExpiryInfo(computedPaidUntil);
       const computedPaymentStatus: 'paid' | 'due_soon' | 'overdue' =
         expiryInfo.status === 'overdue'
@@ -3771,7 +3902,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const latestPayDate = datedEntries.length > 0 ? datedEntries[datedEntries.length - 1] : undefined;
 
       const updatedStudents = prev.students.map((s: Student) => {
-        if (s.id === entityId || (targetApp?.studentId && s.id === targetApp.studentId)) {
+        if (s.id === entityId || (liveTargetApp?.studentId && s.id === liveTargetApp.studentId)) {
           return {
             ...s,
             monthlyTariff: summary.monthlyRate,
@@ -3787,7 +3918,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
 
       const updatedApplications = prev.applications.map((a: Application) => {
-        if (a.id === entityId || (targetStudent?.applicationId && a.id === targetStudent.applicationId)) {
+        if (a.id === entityId || (liveTargetStudent?.applicationId && a.id === liveTargetStudent.applicationId)) {
           return {
             ...a,
             monthlyTariff: summary.monthlyRate,
@@ -3799,7 +3930,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const updatedContracts = prev.contracts.map((c: Contract) => {
         if (
           c.status === 'active' &&
-          (c.studentId === entityId || (targetApp?.studentId && c.studentId === targetApp.studentId))
+          (c.studentId === entityId || (liveTargetApp?.studentId && c.studentId === liveTargetApp.studentId))
         ) {
           return {
             ...c,
@@ -3809,7 +3940,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return c;
       });
 
-      return {
+      const nextState = {
         ...prev,
         billingLedgers: nextLedgers,
         payments: nextPayments,
@@ -3817,110 +3948,18 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         applications: updatedApplications,
         contracts: updatedContracts,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
-    const syncTargetStudent = students.find((s: Student) => s.id === entityId);
-    const syncSanitizedOverride =
-      updates.monthlyRateOverride !== undefined &&
-      Number.isFinite(updates.monthlyRateOverride) &&
-      updates.monthlyRateOverride > 0
-        ? safeAmount(updates.monthlyRateOverride)
-        : undefined;
-    const syncPaymentsToPersist: Payment[] = [];
-    const syncPaidUntilDates: string[] = [];
-    if (isValidIsoDate(updates.paidUntil)) {
-      syncPaidUntilDates.push(updates.paidUntil!.trim());
-    }
-    let syncTxIdx = 0;
-    ACADEMIC_BILLING_MONTHS.forEach((m) => {
-      const raw = updates.months[m.period];
-      const st = raw?.status || 'pending';
-      const paidAmt = st === 'pending' ? 0 : safeAmount(raw?.paidAmount);
-      if (st === 'pending' || paidAmt <= 0) return;
-
-      const pDt = ensureDateTimeValue(raw?.paymentDate || nowDateTime);
-      const pUntil = isValidIsoDate(raw?.paidUntil)
-        ? raw!.paidUntil!.trim()
-        : addDaysToDateStr(pDt, 30);
-      if (isValidIsoDate(pUntil)) syncPaidUntilDates.push(pUntil);
-
-      const existingRows = payments.filter(
-        (p: Payment) =>
-          p.studentId === entityId && p.periodMonth === m.period && p.status === 'completed'
-      );
-      const existingSum = existingRows.reduce((acc: number, p: Payment) => acc + safeAmount(p.amount), 0);
-
-      if (existingRows.length > 0 && existingSum === paidAmt) {
-        existingRows.forEach((p: Payment) => {
-          syncPaymentsToPersist.push({
-            ...p,
-            paidUntil: isValidIsoDate(raw?.paidUntil) ? raw!.paidUntil!.trim() : p.paidUntil || pUntil,
-          });
-        });
-      } else if (existingRows.length > 0 && paidAmt > existingSum) {
-        existingRows.forEach((p: Payment) => syncPaymentsToPersist.push(p));
-        syncTxIdx += 1;
-        syncPaymentsToPersist.push({
-          id: `PAY-${Date.now() + syncTxIdx}-${m.period.slice(-2).toUpperCase()}`,
-          studentId: entityId,
-          studentName: syncTargetStudent?.fullName || 'Rezident',
-          floor: syncTargetStudent?.floor,
-          roomNumber: syncTargetStudent?.roomNumber || '---',
-          bedLabel: syncTargetStudent?.bedIdentifier,
-          amount: paidAmt - existingSum,
-          paymentDate: pDt,
-          paymentTime: extractTimePart(pDt),
-          date: extractDatePart(pDt),
-          paidUntil: pUntil,
-          type: 'income',
-          periodMonth: m.period,
-          paymentMethod: normalizeBillingMethod(raw?.paymentMethod) || 'cash',
-          recordedBy: currentUserName,
-          status: 'completed',
-          notes: raw?.notes?.trim() || undefined,
-        });
-      } else {
-        syncTxIdx += 1;
-        syncPaymentsToPersist.push({
-          id: `PAY-${Date.now() + syncTxIdx}-${m.period.slice(-2).toUpperCase()}`,
-          studentId: entityId,
-          studentName: syncTargetStudent?.fullName || 'Rezident',
-          floor: syncTargetStudent?.floor,
-          roomNumber: syncTargetStudent?.roomNumber || '---',
-          bedLabel: syncTargetStudent?.bedIdentifier,
-          amount: paidAmt,
-          paymentDate: pDt,
-          paymentTime: extractTimePart(pDt),
-          date: extractDatePart(pDt),
-          paidUntil: pUntil,
-          type: 'income',
-          periodMonth: m.period,
-          paymentMethod: normalizeBillingMethod(raw?.paymentMethod) || 'cash',
-          recordedBy: currentUserName,
-          status: 'completed',
-          notes: raw?.notes?.trim() || undefined,
-        });
-      }
-    });
-    syncPaidUntilDates.sort();
-    const resolvedLedgerPaidUntil =
-      syncPaidUntilDates.length > 0
-        ? syncPaidUntilDates[syncPaidUntilDates.length - 1]
-        : '';
-
-    void syncReplaceResidentPayments({
-      residentId: entityId,
-      payments: syncPaymentsToPersist,
-      paidUntil: resolvedLedgerPaidUntil,
-      monthlyRate: syncSanitizedOverride,
-      hasResidentRecord: Boolean(syncTargetStudent),
-    });
-
+    setSyncError(null);
     addAudit('To‘lov jadvali yangilandi', 'BillingLedger', entityId);
+    return { ok: true };
   };
 
   // Upsert a single monthly billing entry (YYYY-MM) without duplicating rows
-  const upsertBillingEntry: DormContextType['upsertBillingEntry'] = (params) => {
+  const upsertBillingEntry: DormContextType['upsertBillingEntry'] = async (params) => {
+    const liveState = stateRef.current;
     const {
       entityId,
       periodMonth,
@@ -3932,23 +3971,23 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       notes,
       monthlyRateOverride,
     } = params;
-    const targetStudent = students.find((s: Student) => s.id === entityId);
+    const targetStudent = liveState.students.find((s: Student) => s.id === entityId);
     const targetApp = targetStudent
-      ? findLinkedApplication(targetStudent, applications)
-      : applications.find((a: Application) => a.id === entityId);
+      ? findLinkedApplication(targetStudent, liveState.applications)
+      : liveState.applications.find((a: Application) => a.id === entityId);
     const activeCnt = targetStudent
-      ? contracts.find((c: Contract) => c.studentId === targetStudent.id && c.status === 'active')
+      ? liveState.contracts.find((c: Contract) => c.studentId === targetStudent.id && c.status === 'active')
       : undefined;
 
-    const currentLedger = billingLedgers[entityId];
+    const currentLedger = (liveState.billingLedgers || {})[entityId];
     const currentSummary = computeStudentBillingSummary({
       entityId,
       student: targetStudent,
       application: targetApp,
       contract: activeCnt,
-      rooms,
-      settings,
-      payments,
+      rooms: liveState.rooms,
+      settings: liveState.settings,
+      payments: liveState.payments,
       ledger: currentLedger,
     });
 
@@ -3999,7 +4038,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updatedAt: new Date().toISOString(),
     };
 
-    updateStudentBillingLedger(entityId, {
+    return updateStudentBillingLedger(entityId, {
       monthlyRateOverride: nextOverride,
       paidUntil: status === 'pending' ? currentLedger?.paidUntil : cleanPaidUntil,
       months: nextMonths,
@@ -4177,6 +4216,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, errorCode: 'unauthorized' };
     }
 
+    const liveStaff = (Array.isArray(stateRef.current.staffUsers) ? stateRef.current.staffUsers : []) as StaffUser[];
     const fullName = data.fullName.trim();
     const roleTitle = data.roleTitle.trim();
     const login = data.login.trim();
@@ -4191,9 +4231,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, errorCode: 'reserved_login' };
     }
 
-    const exists = (staffUsers as StaffUser[]).some(
-      (s) => s.login.trim().toLowerCase() === loweredLogin
-    );
+    const exists = liveStaff.some((s) => s.login.trim().toLowerCase() === loweredLogin);
     if (exists) {
       return { success: false, errorCode: 'duplicate_login' };
     }
@@ -4215,15 +4253,24 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const syncRes = await syncInsertStaffUser(newStaff);
     if (!syncRes.ok) {
+      if (syncRes.error) setSyncError(syncRes.error);
       return { success: false, errorCode: 'sync_error', errorMessage: syncRes.error };
     }
 
     const savedStaff = syncRes.saved || newStaff;
-    setState((prev: typeof state) => ({
-      ...prev,
-      staffUsers: [savedStaff, ...(Array.isArray(prev.staffUsers) ? prev.staffUsers : [])],
-    }));
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        staffUsers: [
+          savedStaff,
+          ...(Array.isArray(prev.staffUsers) ? prev.staffUsers : []).filter((s: StaffUser) => s.id !== savedStaff.id),
+        ],
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
 
+    setSyncError(null);
     addAudit('Xodim akkaunti yaratildi', 'StaffUser', savedStaff.id, undefined, `${savedStaff.fullName} (${savedStaff.roleTitle})`);
     return { success: true, staffUser: savedStaff };
   };
@@ -4233,7 +4280,8 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, errorCode: 'unauthorized' };
     }
 
-    const existing = (staffUsers as StaffUser[]).find((s) => s.id === id);
+    const liveStaff = (Array.isArray(stateRef.current.staffUsers) ? stateRef.current.staffUsers : []) as StaffUser[];
+    const existing = liveStaff.find((s) => s.id === id);
     if (!existing) {
       return { success: false, errorCode: 'not_found' };
     }
@@ -4256,7 +4304,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, errorCode: 'reserved_login' };
     }
 
-    const duplicate = (staffUsers as StaffUser[]).some(
+    const duplicate = liveStaff.some(
       (s) => s.id !== id && s.login.trim().toLowerCase() === loweredLogin
     );
     if (duplicate) {
@@ -4280,25 +4328,31 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     if (!syncRes.ok) {
+      if (syncRes.error) setSyncError(syncRes.error);
       return { success: false, errorCode: 'sync_error', errorMessage: syncRes.error };
     }
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).map((s: StaffUser) =>
-        s.id === id
-          ? {
-              ...s,
-              fullName: nextFullName,
-              roleTitle: nextRoleTitle,
-              login: nextLogin,
-              password: nextPassword,
-              isActive: nextIsActive,
-            }
-          : s
-      ),
-    }));
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).map((s: StaffUser) =>
+          s.id === id
+            ? {
+                ...s,
+                fullName: nextFullName,
+                roleTitle: nextRoleTitle,
+                login: nextLogin,
+                password: nextPassword,
+                isActive: nextIsActive,
+              }
+            : s
+        ),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
 
+    setSyncError(null);
     addAudit(
       updates.password ? 'Xodim paroli/ma\'lumotlari yangilandi' : 'Xodim ma\'lumotlari yangilandi',
       'StaffUser',
@@ -4314,22 +4368,29 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false };
     }
 
-    const existing = (staffUsers as StaffUser[]).find((s) => s.id === id);
+    const liveStaff = (Array.isArray(stateRef.current.staffUsers) ? stateRef.current.staffUsers : []) as StaffUser[];
+    const existing = liveStaff.find((s) => s.id === id);
     if (!existing) return { success: false };
 
     const nextActive = !existing.isActive;
     const syncRes = await syncUpdateStaffUser(id, { isActive: nextActive });
     if (!syncRes.ok) {
+      if (syncRes.error) setSyncError(syncRes.error);
       return { success: false, errorMessage: syncRes.error };
     }
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).map((s: StaffUser) =>
-        s.id === id ? { ...s, isActive: nextActive } : s
-      ),
-    }));
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).map((s: StaffUser) =>
+          s.id === id ? { ...s, isActive: nextActive } : s
+        ),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
 
+    setSyncError(null);
     addAudit(
       'Xodim holati o\'zgartirildi',
       'StaffUser',
@@ -4345,31 +4406,65 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false };
     }
 
-    const existing = (staffUsers as StaffUser[]).find((s) => s.id === id);
+    const liveStaff = (Array.isArray(stateRef.current.staffUsers) ? stateRef.current.staffUsers : []) as StaffUser[];
+    const existing = liveStaff.find((s) => s.id === id);
     const syncRes = await syncDeleteStaffUser(id);
     if (!syncRes.ok) {
+      if (syncRes.error) setSyncError(syncRes.error);
       return { success: false, errorMessage: syncRes.error };
     }
 
-    setState((prev: typeof state) => ({
-      ...prev,
-      staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).filter(
-        (s: StaffUser) => s.id !== id
-      ),
-    }));
+    setState((prev: typeof state) => {
+      const nextState = {
+        ...prev,
+        staffUsers: (Array.isArray(prev.staffUsers) ? prev.staffUsers : []).filter(
+          (s: StaffUser) => s.id !== id
+        ),
+      };
+      stateRef.current = nextState;
+      return nextState;
+    });
 
+    setSyncError(null);
     addAudit('Xodim akkaunti o\'chirildi', 'StaffUser', id, existing?.fullName, undefined);
     return { success: true };
   };
 
-  const updateSettings = (newSettings: DormSettings) => {
+  const updateSettings: DormContextType['updateSettings'] = async (newSettings) => {
     if (role === 'security') {
-      console.warn('Security role is not permitted to modify dorm settings.');
-      return;
+      const err = 'Security role is not permitted to modify dorm settings.';
+      console.warn(err);
+      return { ok: false, error: err };
+    }
+
+    const liveState = stateRef.current;
+    const updatedRoomsForSync: Room[] = liveState.rooms.map((r: Room) => ({
+      ...r,
+      priceMonthly: newSettings.roomTariffs[r.type] ?? r.priceMonthly,
+    }));
+    const updatedStudentsForSync: Student[] = liveState.students.map((s: Student) => {
+      const rm: Room | undefined = s.roomId
+        ? updatedRoomsForSync.find((r: Room) => r.id === s.roomId)
+        : undefined;
+      const resolvedType: RoomType | undefined = (rm?.type || s.roomType) as RoomType | undefined;
+      const nextTariff =
+        resolvedType && newSettings.roomTariffs[resolvedType] !== undefined
+          ? newSettings.roomTariffs[resolvedType]
+          : s.monthlyTariff;
+      return {
+        ...s,
+        roomType: resolvedType,
+        monthlyTariff: nextTariff,
+      };
+    });
+
+    const syncRes = await syncRoomTariffChanges(updatedRoomsForSync, updatedStudentsForSync);
+    if (!syncRes.ok) {
+      setSyncError(syncRes.error);
+      return { ok: false, error: syncRes.error };
     }
 
     setState((prev: typeof state) => {
-      // Update room prices & active student tariffs when tariffs change
       const updatedRooms = prev.rooms.map((r: Room) => {
         const priceMonthly = newSettings.roomTariffs[r.type] ?? r.priceMonthly;
         return { ...r, priceMonthly };
@@ -4410,36 +4505,20 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           paymentStatus: (summary.remainingBalance > 0 ? 'overdue' : 'paid') as 'overdue' | 'paid',
         };
       });
-      return {
+      const nextState = {
         ...prev,
         settings: newSettings,
         rooms: updatedRooms,
         contracts: updatedContracts,
         students: updatedStudents,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
-    const updatedRoomsForSync: Room[] = rooms.map((r: Room) => ({
-      ...r,
-      priceMonthly: newSettings.roomTariffs[r.type] ?? r.priceMonthly,
-    }));
-    const updatedStudentsForSync: Student[] = students.map((s: Student) => {
-      const rm: Room | undefined = s.roomId
-        ? updatedRoomsForSync.find((r: Room) => r.id === s.roomId)
-        : undefined;
-      const resolvedType: RoomType | undefined = (rm?.type || s.roomType) as RoomType | undefined;
-      const nextTariff =
-        resolvedType && newSettings.roomTariffs[resolvedType] !== undefined
-          ? newSettings.roomTariffs[resolvedType]
-          : s.monthlyTariff;
-      return {
-        ...s,
-        roomType: resolvedType,
-        monthlyTariff: nextTariff,
-      };
-    });
-    void syncRoomTariffChanges(updatedRoomsForSync, updatedStudentsForSync);
 
+    setSyncError(null);
     addAudit('Tizim sozlamalari yangilandi', 'Settings', 'global');
+    return { ok: true };
   };
 
   const resetToDefaults = () => {
@@ -4782,7 +4861,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, errorMessage: 'Unauthorized' };
     }
 
-    const target = (students as Student[]).find((s) => s.id === studentId);
+    const target = (stateRef.current.students as Student[]).find((s) => s.id === studentId);
     if (!target) {
       return { success: false, errorMessage: 'Resident not found' };
     }
@@ -4801,6 +4880,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       tempPassword: newTempPassword,
     });
     if (!syncRes.ok) {
+      if (syncRes.error) setSyncError(syncRes.error);
       return { success: false, errorMessage: syncRes.error };
     }
 
@@ -4832,7 +4912,7 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         (acc) => acc.studentId === studentId || phonesMatch(acc.phone, target.phone)
       );
       const updatedAcct: StoredUserAccount = {
-        id: existingIdx >= 0 ? existingAccounts[existingIdx].id : `acct-${Date.now()}`,
+        id: existingIdx >= 0 ? existingAccounts[existingIdx].id : generateUniqueId('acct'),
         identifier: phoneKey.length >= 7 ? phoneKey : formattedPhone.toLowerCase(),
         phone: formattedPhone,
         role: 'student',
@@ -4847,14 +4927,17 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? existingAccounts.map((acc, idx) => (idx === existingIdx ? updatedAcct : acc))
           : [updatedAcct, ...existingAccounts];
 
-      return {
+      const nextState = {
         ...prev,
         students: nextStudents,
         applications: nextApplications,
         userAccounts: nextUserAccounts,
       };
+      stateRef.current = nextState;
+      return nextState;
     });
 
+    setSyncError(null);
     addAudit('Rezident vaqtinchalik paroli yangilandi', 'Student', studentId, undefined, target.fullName);
     return { success: true, tempPassword: newTempPassword };
   };
@@ -5048,7 +5131,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     });
 
-    void syncUpsertResident(targetStudent);
+    syncUpsertResident(targetStudent).then((res) => {
+      if (!res.ok) setSyncError(res.error);
+    });
     setActiveStudentId(targetStudent.id);
     setRole('student');
     addAudit('Talaba ro‘yxatdan o‘tdi', 'Auth', targetStudent.id, undefined, formattedPhone);
@@ -5313,7 +5398,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
         payments: nextPayments,
       };
     });
-    void syncUpsertResident(newStudent);
+    syncUpsertResident(newStudent).then((res) => {
+      if (!res.ok) setSyncError(res.error);
+    });
     setActiveStudentId(newStudent.id);
     return newStudent.id;
   };
@@ -5345,6 +5432,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setRoomFilter,
       isLoadingData,
       hasSyncedSupabase,
+      syncError,
+      clearSyncError,
+      reportSyncError,
       refreshFromSupabase,
       addStudent,
       createResidentWithPlacement,
@@ -5430,6 +5520,9 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       roomFilter,
       isLoadingData,
       hasSyncedSupabase,
+      syncError,
+      clearSyncError,
+      reportSyncError,
       refreshFromSupabase,
       refreshStaffUsers,
       canConfigureRooms,

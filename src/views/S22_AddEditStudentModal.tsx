@@ -46,6 +46,7 @@ import {
   ACADEMIC_BILLING_MONTHS,
   addMonthsToDateStr,
   ensureDateTimeValue,
+  formatAmountDigits,
   formatShortDateDisplay,
   getCurrentBillingPeriod,
   getCurrentLocalDateTime,
@@ -53,6 +54,7 @@ import {
   safeAmount,
 } from '../utils/billingUtils';
 import { PaymentExpiryBadge } from '../components/PaymentExpiryBadge';
+import { AmountInput } from '../components/AmountInput';
 
 interface AddEditProps {
   onClose: () => void;
@@ -416,8 +418,8 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
         },
       });
 
-      if (!res) {
-        setFormError(t('students.modal.errSelectBed'));
+      if (!res.ok) {
+        setFormError(res.error || t('students.modal.errSelectBed'));
         return;
       }
 
@@ -1089,13 +1091,10 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
                       {t('billing.rateOverrideLabel')}:
                     </label>
                     <div className="flex items-center gap-2 flex-1">
-                      <input
-                        type="number"
-                        min={0}
-                        step={50000}
+                      <AmountInput
                         value={monthlyRateOverrideInput}
-                        onChange={(e) => setMonthlyRateOverrideInput(e.target.value)}
-                        placeholder={String(defaultResolvedTariff)}
+                        onChange={(cleanDigits) => setMonthlyRateOverrideInput(cleanDigits)}
+                        placeholder={formatAmountDigits(defaultResolvedTariff) || '0'}
                         className="w-full sm:w-44 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#C6A15B]"
                       />
                       {parsedOverride > 0 && (
@@ -1177,15 +1176,11 @@ export const S22_AddEditStudentModal: React.FC<AddEditProps> = ({
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                         {t('students.modal.partialAmountLabel')}
                       </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={expectedTotalForDuration}
-                        step={1000}
+                      <AmountInput
                         value={monthPartialInput}
-                        onChange={(e) => setMonthPartialInput(e.target.value)}
-                        placeholder={String(Math.round(expectedTotalForDuration / 2))}
-                        className={inputBaseClass}
+                        onChange={(cleanDigits) => setMonthPartialInput(cleanDigits)}
+                        placeholder="0"
+                        className={`${inputBaseClass} font-bold tabular-nums`}
                       />
                     </div>
                   )}

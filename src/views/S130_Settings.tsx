@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { useDorm } from '../context/DormContext';
 import { useI18n } from '../i18n/I18nContext';
 import { RoomTariff, RoomType, ROOM_TYPE_ORDER } from '../types';
-import { Save, RefreshCw } from 'lucide-react';
+import { Save, RefreshCw, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { LanguageSwitcher } from '../components/LanguageSwitcher';
+import { AmountInput } from '../components/AmountInput';
 
 export const S130_Settings: React.FC = () => {
   const { settings, updateSettings, resetToDefaults } = useDorm();
@@ -11,6 +12,9 @@ export const S130_Settings: React.FC = () => {
 
   const [tariffs, setTariffs] = useState<RoomTariff>({ ...settings.roomTariffs });
   const [retentionMonths, setRetentionMonths] = useState(settings.retentionMonths);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     setTariffs({ ...settings.roomTariffs });
@@ -25,14 +29,27 @@ export const S130_Settings: React.FC = () => {
     lux: { labelKey: 'settings.luxTariff', isPlus: false },
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateSettings({
-      ...settings,
-      roomTariffs: { ...tariffs },
-      retentionMonths,
-    });
-    alert(t('settings.saveSuccess'));
+    if (isSaving) return;
+    setSaveMessage(null);
+    setSaveError(null);
+    setIsSaving(true);
+    try {
+      const res = await updateSettings({
+        ...settings,
+        roomTariffs: { ...tariffs },
+        retentionMonths,
+      });
+      if (!res.ok) {
+        setSaveError(res.error);
+        return;
+      }
+      setSaveMessage(t('settings.saveSuccess'));
+      window.setTimeout(() => setSaveMessage(null), 4000);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -89,17 +106,15 @@ export const S130_Settings: React.FC = () => {
                   >
                     {t(meta.labelKey)}:
                   </label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={50000}
-                    value={value}
-                    onChange={(e) =>
+                  <AmountInput
+                    value={value > 0 ? String(value) : ''}
+                    onChange={(_cleanDigits, numericVal) =>
                       setTariffs((prev) => ({
                         ...prev,
-                        [type]: Number(e.target.value),
+                        [type]: numericVal,
                       }))
                     }
+                    placeholder="0"
                     className={`w-full px-3 py-2 bg-white border rounded-xl font-bold font-mono focus:outline-none focus:ring-2 focus:ring-[#C6A15B] ${
                       meta.isPlus
                         ? 'border-amber-300 text-amber-950'
@@ -136,12 +151,27 @@ export const S130_Settings: React.FC = () => {
           </div>
         </div>
 
+        {saveError && (
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="break-words">{saveError}</span>
+          </div>
+        )}
+
+        {saveMessage && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            <span>{saveMessage}</span>
+          </div>
+        )}
+
         <div className="pt-4 border-t border-slate-100 flex justify-end">
           <button
             type="submit"
-            className="px-6 py-2.5 bg-[#101C32] hover:bg-[#1A2D4F] border border-[#C6A15B]/50 text-[#C6A15B] hover:text-white font-extrabold rounded-xl flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+            disabled={isSaving}
+            className="px-6 py-2.5 bg-[#101C32] hover:bg-[#1A2D4F] disabled:opacity-50 border border-[#C6A15B]/50 text-[#C6A15B] hover:text-white font-extrabold rounded-xl flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
           >
-            <Save className="w-4 h-4 text-[#C6A15B]" /> {t('common.save')}
+            <Save className="w-4 h-4 text-[#C6A15B]" /> {isSaving ? '...' : t('common.save')}
           </button>
         </div>
       </form>
