@@ -3,7 +3,8 @@ import { useDorm } from '../context/DormContext';
 import { useI18n } from '../i18n/I18nContext';
 import {
   ACADEMIC_BILLING_MONTHS,
-  addMonthsToDateStr,
+  computeNextPaidUntilDate,
+  computePaymentExpiryInfo,
   computeStudentBillingSummary,
   ensureDateTimeValue,
   findLinkedApplication,
@@ -107,7 +108,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
   const [durationMonths, setDurationMonths] = useState<number>(1);
   const [paymentDate, setPaymentDate] = useState<string>(() => getCurrentLocalDateTime());
   const [paidUntilDate, setPaidUntilDate] = useState<string>(() =>
-    addMonthsToDateStr(getCurrentLocalDateTime(), 1)
+    computeNextPaidUntilDate(undefined, getCurrentLocalDateTime(), 1)
   );
   const [paidUntilManual, setPaidUntilManual] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<BillingPaymentMethod>('cash');
@@ -173,6 +174,33 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
     return { expected: effectiveMonthlyRate, alreadyPaid, remaining };
   }, [selectedSummary, periodMonth, effectiveMonthlyRate, durationMonths]);
 
+  // Compute anchored auto expiration date:
+  // - If resident is completing an active (non-overdue) partial shortfall on the selected period (1 mo),
+  //   keep their existing active paidUntilDate so paying the remainder doesn't add an unpaid extra month.
+  // - Otherwise (overdue renewal, full/early renewal, or multi-month payment), anchor to
+  //   selectedSummary.paidUntilDate + N months so overdue days are never unfairly erased.
+  // - If resident has no previous paidUntilDate (first payment), anchor to paymentDate + N months.
+  const computeAutoPaidUntil = (
+    targetPaymentDateTime: string,
+    targetMonths: number
+  ): string => {
+    const prevPaidUntil = selectedSummary?.paidUntilDate;
+    if (prevPaidUntil && targetMonths === 1) {
+      const expiry = computePaymentExpiryInfo(prevPaidUntil);
+      const row = selectedSummary?.months.find((m) => m.period === periodMonth);
+      const alreadyPaid = row ? row.paidAmount : 0;
+      const isActivePartialShortfall =
+        expiry.status !== 'overdue' &&
+        alreadyPaid > 0 &&
+        effectiveMonthlyRate > 0 &&
+        alreadyPaid < effectiveMonthlyRate;
+      if (isActivePartialShortfall) {
+        return prevPaidUntil;
+      }
+    }
+    return computeNextPaidUntilDate(prevPaidUntil, targetPaymentDateTime, targetMonths);
+  };
+
   // Preload fields when resident or period changes
   useEffect(() => {
     if (!selectedSummary) return;
@@ -180,7 +208,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
     const nowDt = getCurrentLocalDateTime();
     setDurationMonths(1);
     setPaymentDate(nowDt);
-    setPaidUntilDate(addMonthsToDateStr(nowDt, 1));
+    setPaidUntilDate(computeAutoPaidUntil(nowDt, 1));
     setPaidUntilManual(false);
     setNotes('');
 
@@ -195,18 +223,18 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
         : effectiveMonthlyRate;
     setAmountInput(sanitizeAmountDigits(initialTarget));
     setPaymentMethod(normalizeSelectableMethod(row?.paymentMethod));
-  }, [studentId, periodMonth, Boolean(selectedSummary)]);
+  }, [studentId, periodMonth, Boolean(selectedSummary), selectedSummary?.paidUntilDate]);
 
   const handlePaymentDateChange = (nextDateTime: string) => {
     setPaymentDate(nextDateTime);
     if (!paidUntilManual && nextDateTime) {
-      setPaidUntilDate(addMonthsToDateStr(nextDateTime, durationMonths));
+      setPaidUntilDate(computeAutoPaidUntil(nextDateTime, durationMonths));
     }
   };
 
   const handleDurationChange = (months: number) => {
     setDurationMonths(months);
-    setPaidUntilDate(addMonthsToDateStr(paymentDate, months));
+    setPaidUntilDate(computeAutoPaidUntil(paymentDate, months));
     setPaidUntilManual(false);
     const row = selectedSummary?.months.find((m) => m.period === periodMonth);
     const alreadyPaid = row ? row.paidAmount : 0;
@@ -252,7 +280,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
     const resolvedPaidUntil =
       paidUntilDate && /^\d{4}-\d{2}-\d{2}$/.test(paidUntilDate)
         ? paidUntilDate
-        : addMonthsToDateStr(normalizedDateTime, durationMonths);
+        : computeAutoPaidUntil(normalizedDateTime, durationMonths);
 
     setIsSaving(true);
     try {
@@ -532,7 +560,7 @@ export const S52_AddPaymentModal: React.FC<AddPaymentProps> = ({ initialStudentI
                     <button
                       type="button"
                       onClick={() => {
-                        setPaidUntilDate(addMonthsToDateStr(paymentDate, durationMonths));
+                        setPaidUntilDate(computeAutoPaidUntil(paymentDate, durationMonths));
                         setPaidUntilManual(false);
                       }}
                       className="px-2 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer shrink-0"

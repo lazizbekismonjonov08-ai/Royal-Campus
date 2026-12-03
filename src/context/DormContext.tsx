@@ -46,6 +46,7 @@ import {
   addDaysToDateStr,
   addMonthsToDateStr,
   comparePaymentsChronoDesc,
+  computeNextPaidUntilDate,
   computePaymentExpiryInfo,
   computeStudentBillingSummary,
   ensureDateTimeValue,
@@ -3295,9 +3296,6 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const period = paymentData.periodMonth || getCurrentBillingPeriod();
     const normMethod: BillingPaymentMethod =
       normalizeBillingMethod(paymentData.paymentMethod) || 'cash';
-    const resolvedPaidUntil = isValidIsoDate(paymentData.paidUntil)
-      ? paymentData.paidUntil!.trim()
-      : addDaysToDateStr(paymentDateTime, 30);
 
     const existingEntityLedger = (liveState.billingLedgers || {})[paymentData.studentId];
     const nextOverride =
@@ -3331,6 +3329,14 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       payments: liveState.payments,
       ledger: ledgerForCalc,
     });
+
+    const resolvedPaidUntil = isValidIsoDate(paymentData.paidUntil)
+      ? paymentData.paidUntil!.trim()
+      : computeNextPaidUntilDate(
+          priorSummary.paidUntilDate || std?.paidUntil,
+          paymentDateTime,
+          1
+        );
 
     const currentMonthRow = priorSummary.months.find((m) => m.period === period);
     const nextMonthPaid = safeAmount(currentMonthRow?.paidAmount) + cleanAmount;
@@ -3615,11 +3621,16 @@ export const DormProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ledger: (liveState.billingLedgers || {})[studentId],
     });
     const targetPeriod = summary.nextDuePeriod || getCurrentBillingPeriod();
+    const nextPaidUntil = computeNextPaidUntilDate(
+      summary.paidUntilDate || targetStudent?.paidUntil,
+      nowDateTime,
+      1
+    );
     return recordPayment({
       studentId,
       amount,
       paymentDate: nowDateTime,
-      paidUntil: addDaysToDateStr(nowDateTime, 30),
+      paidUntil: nextPaidUntil,
       periodMonth: targetPeriod,
       paymentMethod: 'cash',
     });

@@ -237,6 +237,27 @@ export function addMonthsToDateStr(dateOrDateTimeStr?: string, months = 1): stri
   return `${targetYear}-${pad2(targetMonthIndex + 1)}-${pad2(clampedDay)}`;
 }
 
+/**
+ * Computes the next payment expiration date ("Amal qilish muddati (gacha)") in YYYY-MM-DD:
+ * - If the resident already has a previous expiration date (`previousPaidUntil`, whether active
+ *   or overdue), adds `durationMonths` calendar months directly to `previousPaidUntil`
+ *   (preserving billing cycle day-of-month safely with month-end clamping) instead of resetting
+ *   a brand-new 30-day window from today.
+ * - If no previous expiration date exists (first payment), adds `durationMonths` to `paymentDate`.
+ */
+export function computeNextPaidUntilDate(
+  previousPaidUntil?: string,
+  paymentDate?: string,
+  durationMonths = 1
+): string {
+  const safeMonths = Math.max(1, Math.round(Number(durationMonths) || 1));
+  const prevClean = extractDatePart(previousPaidUntil);
+  if (isValidIsoDate(prevClean)) {
+    return addMonthsToDateStr(prevClean, safeMonths);
+  }
+  return addMonthsToDateStr(paymentDate || getCurrentLocalDateTime(), safeMonths);
+}
+
 export function getLocalizedMonthShortNames(lang: Language): string[] {
   if (lang === 'ru') {
     return ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн', 'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек'];
@@ -793,18 +814,11 @@ export function computeResidentDebtBalance(params: {
     }
 
     if (end) {
-      if (start && start < highWaterPaidUntil) {
-        // Early renewal or partial adjustment extending from previous paidUntil
-        const extensionMonths = estimateCalendarMonthsDuration(highWaterPaidUntil, end, 0);
-        coveredMonths += extensionMonths;
-      } else if (start && end > start) {
-        // New billing cycle starting on or after previous paidUntil
-        coveredMonths += estimateCalendarMonthsDuration(start, end, 1);
-      } else if (r.amount > 0) {
-        coveredMonths += Math.max(1, Math.round(r.amount / cleanRate));
-      } else {
-        coveredMonths += 1;
-      }
+      // Measure continuous billing cycle months extended beyond highWaterPaidUntil so
+      // overdue renewals anchored to previousPaidUntil (e.g. 23 days overdue + 1 or 2 months),
+      // early renewals, and partial-installment date tweaks are all counted accurately.
+      const extensionMonths = estimateCalendarMonthsDuration(highWaterPaidUntil, end, 0);
+      coveredMonths += extensionMonths;
       highWaterPaidUntil = end;
     } else if (r.amount > 0) {
       coveredMonths += Math.max(1, Math.round(r.amount / cleanRate));
